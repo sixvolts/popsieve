@@ -121,7 +121,62 @@ static int verify_parity(void) {
 
     free(W);
     free(X);
-    printf("PASS: CPU SIMD (%s) 100%% bit-exact parity vs C99 reference (1b/2b, 1..4b acts, full/dyn_x/static_w/hybrid, N=11, r=1..2, F16/BF16, zero/NaN/Inf, K=173)\n",
+
+    /* Also verify 100% bit-exact parity with Hadamard rotation (pow2 K=256 and 2-round K=384) */
+    {
+        int32_t ks[2] = { 256, 384 };
+        for (int ki = 0; ki < 2; ++ki) {
+            const int32_t Vh = 600, Kh = ks[ki], Nh = 9;
+            float * Wh = (float *)malloc((size_t)Vh * (size_t)Kh * sizeof(float));
+            float * Xh = (float *)malloc((size_t)Nh * (size_t)Kh * sizeof(float));
+            if (!Wh || !Xh) { free(Wh); free(Xh); return 1; }
+            for (int32_t i = 0; i < Vh * Kh; ++i) Wh[i] = rng_f32() * 0.5f;
+            for (int32_t i = 0; i < Nh * Kh; ++i) Xh[i] = rng_f32() * 2.0f;
+            Xh[0] = 25.0f; /* outlier spike */
+            for (int32_t j = 0; j < Kh; ++j) Xh[7 * Kh + j] = 0.0f; /* zero row */
+            Xh[8 * Kh + 5] = NAN; /* NaN row */
+
+            popsieve_tensor tWh = { Wh, POPSIEVE_DTYPE_F32, Vh, Kh, 0 };
+            popsieve_tensor tXh = { Xh, POPSIEVE_DTYPE_F32, Nh, Kh, 0 };
+
+            for (int wb = 1; wb <= 2; ++wb) {
+                popsieve_config cfg = popsieve_default_config();
+                cfg.weight_bits  = wb;
+                cfg.use_hadamard = 1;
+                popsieve_index idx;
+                if (popsieve_build_index(&tWh, &cfg, &idx) != POPSIEVE_OK) return 1;
+
+                popsieve_shortlist_params p = popsieve_default_shortlist_params();
+                p.act_bits   = 4;
+                p.clip_sigma = 4.0f;
+                p.r_per_wave = 2;
+                int32_t Mh = 2 * idx.n_waves;
+                int32_t * rh = (int32_t *)malloc((size_t)Nh * (size_t)Mh * sizeof(int32_t));
+                int32_t * sh = (int32_t *)malloc((size_t)Nh * (size_t)Mh * sizeof(int32_t));
+                if (!rh || !sh) {
+                    free(rh); free(sh); popsieve_free_index(&idx); free(Wh); free(Xh);
+                    return 1;
+                }
+                popsieve_tensor trh = { rh, POPSIEVE_DTYPE_I32, Nh, Mh, 0 };
+                popsieve_tensor tsh = { sh, POPSIEVE_DTYPE_I32, Nh, Mh, 0 };
+                if (popsieve_shortlist(&idx, &tXh, &p, &trh, NULL) != POPSIEVE_OK ||
+                    popsieve_shortlist_cpu_simd(&idx, &tXh, &p, &tsh) != POPSIEVE_OK) {
+                    free(rh); free(sh); popsieve_free_index(&idx); free(Wh); free(Xh);
+                    return 1;
+                }
+                if (memcmp(rh, sh, (size_t)Nh * (size_t)Mh * sizeof(int32_t)) != 0) {
+                    fprintf(stderr, "HADAMARD PARITY FAIL K=%d wb=%d\n", Kh, wb);
+                    free(rh); free(sh); popsieve_free_index(&idx); free(Wh); free(Xh);
+                    return 1;
+                }
+                free(rh); free(sh);
+                popsieve_free_index(&idx);
+            }
+            free(Wh); free(Xh);
+        }
+    }
+
+    printf("PASS: CPU SIMD (%s) 100%% bit-exact parity vs C99 reference (1b/2b, 1..4b acts, full/dyn_x/static_w/hybrid, N=11, r=1..2, F16/BF16, zero/NaN/Inf, K=173, Hadamard K=256/384)\n",
            popsieve_cpu_simd_name());
     return 0;
 }
@@ -165,6 +220,26 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     popsieve_index idx2 = idx1;
     idx2.weight_bits = 2; idx2.mag_table = mag_t;
 
+    /* Hadamard-enabled 1-bit index (exact same table bytes + tiny K-length d1/perm/d2 metadata) */
+    int32_t h_block = (int32_t)((uint32_t)K & (uint32_t)(-(uint32_t)K));
+    while (h_block > 8192) h_block >>= 1;
+    int32_t h_two   = (h_block < K) ? 1 : 0;
+    float   * h_d1   = (float *)malloc((size_t)K * sizeof(float));
+    int32_t * h_perm = h_two ? (int32_t *)malloc((size_t)K * sizeof(int32_t)) : NULL;
+    float   * h_d2   = h_two ? (float *)malloc((size_t)K * sizeof(float)) : NULL;
+    if (!h_d1 || (h_two && (!h_perm || !h_d2))) {
+        free(h_d1); free(h_perm); free(h_d2);
+        free(sign_t); free(mag_t); free(we); free(swo); free(X); free(out_ids);
+        return 1;
+    }
+    for (int32_t j = 0; j < K; ++j) {
+        h_d1[j] = (j & 1) ? 1.0f : -1.0f;
+        if (h_two) { h_perm[j] = (j * 131) % K; h_d2[j] = (j & 2) ? 1.0f : -1.0f; }
+    }
+    popsieve_index idx1_h = idx1;
+    idx1_h.use_hadamard = 1; idx1_h.hadamard_block = h_block; idx1_h.hadamard_two_round = h_two;
+    idx1_h.hadamard_d1 = h_d1; idx1_h.hadamard_perm = h_perm; idx1_h.hadamard_d2 = h_d2;
+
     int32_t M = 2 * n_waves;
     popsieve_tensor tX = { X, POPSIEVE_DTYPE_F32, N, K, 0 };
     popsieve_tensor tO = { out_ids, POPSIEVE_DTYPE_I32, N, M, 0 };
@@ -176,12 +251,13 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     printf("| ----------------------- | ---------: | -----------: | ------------: | ------: | ------------: |\n");
 
     struct { const char * name; const popsieve_index * idx; int ab; float sig; int mw; } cfgs[] = {
-        { "1b / 3b@3s / full",       &idx1, 3, 3.0f, 0 },
-        { "1b / 4b@6s / full",       &idx1, 4, 6.0f, 0 },
-        { "1b / 3b@3s / 50% dyn_x",  &idx1, 3, 3.0f, n_words / 2 },
-        { "2b / 3b@3s / 50% dyn_x",  &idx2, 3, 3.0f, n_words / 2 },
-        { "2b / 4b@6s / 50% dyn_x",  &idx2, 4, 6.0f, n_words / 2 },
-        { "2b / 4b@6s / full",       &idx2, 4, 6.0f, 0 },
+        { "1b / 3b@3s / full",       &idx1,   3, 3.0f, 0 },
+        { "1b / 4b@6s / full",       &idx1,   4, 6.0f, 0 },
+        { "1b-Had / 3b@3s / full",   &idx1_h, 3, 3.0f, 0 },
+        { "1b-Had / 4b@4s / full",   &idx1_h, 4, 4.0f, 0 },
+        { "1b / 3b@3s / 50% dyn_x",  &idx1,   3, 3.0f, n_words / 2 },
+        { "2b / 4b@6s / 50% dyn_x",  &idx2,   4, 6.0f, n_words / 2 },
+        { "2b / 4b@6s / full",       &idx2,   4, 6.0f, 0 },
     };
 
     int rc = 0;
@@ -220,6 +296,7 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
                cfgs[ci].name, bytes / (1024.0 * 1024.0), ref_ms, simd_ms, ref_ms / simd_ms, gbs);
     }
 
+    free(h_d1); free(h_perm); free(h_d2);
     free(sign_t); free(mag_t); free(we); free(swo); free(X); free(out_ids);
     return rc;
 }

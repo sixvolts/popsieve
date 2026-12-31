@@ -217,7 +217,7 @@ static int verify_parity(void) {
         HIP_CHECK(hipFree(d_sc)); HIP_CHECK(hipFree(d_ol)); HIP_CHECK(hipFree(d_oi));
     }
 
-    /* 3. Max-K LDS clamp parity test: K = 16,384 (n_words = 512), act_bits = 4, N = 8 */
+    /* 3. Max-K LDS clamp parity test: K = 16,384 (n_words = 512), act_bits = 4, N = 8, both unrotated & Hadamard (block capped at 8192, 2-round) */
     {
         const int32_t V = 512;
         const int32_t K = 16384;
@@ -229,44 +229,131 @@ static int verify_parity(void) {
 
         popsieve_tensor tW = { W.data(), POPSIEVE_DTYPE_F32, V, K, 0 };
         popsieve_tensor tX = { X.data(), POPSIEVE_DTYPE_F32, N, K, 0 };
-        popsieve_config cfg = popsieve_default_config();
-        cfg.weight_bits = 1;
-        popsieve_index h_idx;
-        PS_CHECK(popsieve_build_index(&tW, &cfg, &h_idx));
-        popsieve_hip_index d_idx;
-        PS_CHECK(popsieve_hip_upload_index(&h_idx, &d_idx));
-
-        popsieve_shortlist_params p = popsieve_default_shortlist_params();
-        p.act_bits    = 4;
-        p.clip_sigma  = 6.0f;
-        p.r_per_wave  = 2;
-        p.energy_mode = POPSIEVE_ENERGY_FULL;
-        p.max_words   = 0;
-
-        int32_t M = 2 * h_idx.n_waves;
-        std::vector<int32_t> ref_ids((size_t)N * M), gpu_ids((size_t)N * M);
-        popsieve_tensor t_ref = { ref_ids.data(), POPSIEVE_DTYPE_I32, N, M, 0 };
-        PS_CHECK(popsieve_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
-
-        float * d_X = nullptr; int32_t * d_cids = nullptr;
+        float * d_X = nullptr;
         HIP_CHECK(hipMalloc(&d_X, X.size() * sizeof(float)));
         HIP_CHECK(hipMemcpy(d_X, X.data(), X.size() * sizeof(float), hipMemcpyHostToDevice));
-        HIP_CHECK(hipMalloc(&d_cids, (size_t)N * M * sizeof(int32_t)));
-        PS_CHECK(popsieve_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
-        HIP_CHECK(hipMemcpy(gpu_ids.data(), d_cids, (size_t)N * M * sizeof(int32_t), hipMemcpyDeviceToHost));
-        for (size_t i = 0; i < ref_ids.size(); ++i) {
-            if (ref_ids[i] != gpu_ids[i]) {
-                fprintf(stderr, "HIP K=16384 LDS-CLAMP PARITY FAIL idx=%zu: ref=%d gpu=%d\n", i, ref_ids[i], gpu_ids[i]);
+
+        for (int had = 0; had <= 1; ++had) {
+            popsieve_config cfg = popsieve_default_config();
+            cfg.weight_bits  = 1;
+            cfg.use_hadamard = had;
+            popsieve_index h_idx;
+            PS_CHECK(popsieve_build_index(&tW, &cfg, &h_idx));
+            if (had && (h_idx.hadamard_block != 8192 || !h_idx.hadamard_two_round)) {
+                fprintf(stderr, "HIP K=16384 HADAMARD BLOCK CAP FAIL: block=%d two_round=%d\n",
+                        h_idx.hadamard_block, h_idx.hadamard_two_round);
                 return 1;
             }
+            popsieve_hip_index d_idx;
+            PS_CHECK(popsieve_hip_upload_index(&h_idx, &d_idx));
+
+            popsieve_shortlist_params p = popsieve_default_shortlist_params();
+            p.act_bits    = 4;
+            p.clip_sigma  = had ? 4.0f : 6.0f;
+            p.r_per_wave  = 2;
+            p.energy_mode = POPSIEVE_ENERGY_FULL;
+            p.max_words   = 0;
+
+            int32_t M = 2 * h_idx.n_waves;
+            std::vector<int32_t> ref_ids((size_t)N * M), gpu_ids((size_t)N * M);
+            popsieve_tensor t_ref = { ref_ids.data(), POPSIEVE_DTYPE_I32, N, M, 0 };
+            PS_CHECK(popsieve_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
+
+            int32_t * d_cids = nullptr;
+            HIP_CHECK(hipMalloc(&d_cids, (size_t)N * M * sizeof(int32_t)));
+            PS_CHECK(popsieve_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
+            HIP_CHECK(hipMemcpy(gpu_ids.data(), d_cids, (size_t)N * M * sizeof(int32_t), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < ref_ids.size(); ++i) {
+                if (ref_ids[i] != gpu_ids[i]) {
+                    fprintf(stderr, "HIP K=16384 LDS-CLAMP PARITY FAIL had=%d idx=%zu: ref=%d gpu=%d\n",
+                            had, i, ref_ids[i], gpu_ids[i]);
+                    return 1;
+                }
+            }
+            HIP_CHECK(hipFree(d_cids));
+            popsieve_hip_free_index(&d_idx);
+            popsieve_free_index(&h_idx);
         }
-        HIP_CHECK(hipFree(d_X)); HIP_CHECK(hipFree(d_cids));
-        popsieve_hip_free_index(&d_idx);
-        popsieve_free_index(&h_idx);
+        HIP_CHECK(hipFree(d_X));
+    }
+
+    /* 4. Hadamard GPU vs C99 parity test (pow2 K=2048 & 2-round K=2304, 1b & 2b, N=9 multi-chunk) */
+    {
+        int32_t ks[2] = { 2048, 2304 };
+        for (int ki = 0; ki < 2; ++ki) {
+            const int32_t V = 512;
+            const int32_t K = ks[ki];
+            const int32_t N = 9;
+            std::vector<float> W((size_t)V * K), X((size_t)N * K);
+            for (size_t i = 0; i < W.size(); ++i) W[i] = rng_f32() * 0.35f;
+            for (size_t i = 0; i < X.size(); ++i) X[i] = rng_f32() * 2.0f;
+            X[0] = 25.0f; /* 20x RMS outlier spike */
+            for (int32_t j = 0; j < K; ++j) X[7 * K + j] = 0.0f; /* zero row */
+            X[8 * K + 5] = NAN; /* NaN row */
+
+            popsieve_tensor tW = { W.data(), POPSIEVE_DTYPE_F32, V, K, 0 };
+            popsieve_tensor tX = { X.data(), POPSIEVE_DTYPE_F32, N, K, 0 };
+            float * d_X = nullptr;
+            HIP_CHECK(hipMalloc(&d_X, X.size() * sizeof(float)));
+            HIP_CHECK(hipMemcpy(d_X, X.data(), X.size() * sizeof(float), hipMemcpyHostToDevice));
+
+            for (int wb = 1; wb <= 2; ++wb) {
+                popsieve_config cfg = popsieve_default_config();
+                cfg.weight_bits  = wb;
+                cfg.use_hadamard = 1;
+                popsieve_index h_idx;
+                PS_CHECK(popsieve_build_index(&tW, &cfg, &h_idx));
+                popsieve_hip_index d_idx;
+                PS_CHECK(popsieve_hip_upload_index(&h_idx, &d_idx));
+
+                popsieve_shortlist_params p = popsieve_default_shortlist_params();
+                p.act_bits   = 4;
+                p.clip_sigma = 4.0f;
+                p.r_per_wave = 2;
+                int32_t M = 2 * h_idx.n_waves;
+                std::vector<int32_t> ref_ids((size_t)N * M), gpu_ids((size_t)N * M);
+                popsieve_tensor t_ref = { ref_ids.data(), POPSIEVE_DTYPE_I32, N, M, 0 };
+                PS_CHECK(popsieve_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
+
+                int32_t * d_cids = nullptr;
+                HIP_CHECK(hipMalloc(&d_cids, (size_t)N * M * sizeof(int32_t)));
+                PS_CHECK(popsieve_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
+                HIP_CHECK(hipMemcpy(gpu_ids.data(), d_cids, (size_t)N * M * sizeof(int32_t), hipMemcpyDeviceToHost));
+                for (size_t i = 0; i < ref_ids.size(); ++i) {
+                    if (ref_ids[i] != gpu_ids[i]) {
+                        fprintf(stderr, "HIP HADAMARD PARITY FAIL K=%d wb=%d idx=%zu: ref=%d gpu=%d\n",
+                                K, wb, i, ref_ids[i], gpu_ids[i]);
+                        return 1;
+                    }
+                }
+                HIP_CHECK(hipFree(d_cids));
+                popsieve_hip_free_index(&d_idx);
+                if (ki == 1 && wb == 1) {
+                    /* Negative validation tests: OOB perm and mismatched K/n_words must be rejected */
+                    popsieve_hip_index bad_dev;
+                    int32_t orig_p = h_idx.hadamard_perm[0];
+                    h_idx.hadamard_perm[0] = K;
+                    if (popsieve_hip_upload_index(&h_idx, &bad_dev) == POPSIEVE_OK) {
+                        fprintf(stderr, "HIP HADAMARD OOB PERM NOT REJECTED\n");
+                        return 1;
+                    }
+                    h_idx.hadamard_perm[0] = orig_p;
+                    int32_t orig_k = h_idx.K;
+                    h_idx.K = orig_k + 64;
+                    if (popsieve_hip_upload_index(&h_idx, &bad_dev) == POPSIEVE_OK) {
+                        fprintf(stderr, "HIP K/N_WORDS MISMATCH NOT REJECTED\n");
+                        return 1;
+                    }
+                    h_idx.K = orig_k;
+                }
+                popsieve_free_index(&h_idx);
+            }
+            HIP_CHECK(hipFree(d_X));
+        }
     }
 
     printf("PASS: HIP GPU Stage-1 & Stage-2 100%% bit-exact parity vs C99 reference "
-           "(1b/2b, 2..4b acts, full/dyn_x/static_w/hybrid, N=11, r=1..2, Q8_0/F32, OOB/zero/NaN/Inf, K=173 & K=16384)\n");
+           "(1b/2b, 2..4b acts, full/dyn_x/static_w/hybrid, N=11, r=1..2, Q8_0/F32, OOB/zero/NaN/Inf, K=173/16384, Hadamard K=2048/2304)\n");
     return 0;
 }
 
@@ -305,9 +392,25 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     popsieve_index h2 = h1;
     h2.weight_bits = 2; h2.mag_table = mag_t.data();
 
-    popsieve_hip_index d1, d2;
+    int32_t h_blk = (int32_t)((uint32_t)K & (uint32_t)(-(uint32_t)K));
+    while (h_blk > 8192) h_blk >>= 1;
+    int32_t h_two = (h_blk < K) ? 1 : 0;
+    std::vector<float>   h_d1(K), h_d2(h_two ? K : 0);
+    std::vector<int32_t> h_perm(h_two ? K : 0);
+    for (int32_t j = 0; j < K; ++j) {
+        h_d1[j] = (j & 1) ? 1.0f : -1.0f;
+        if (h_two) { h_perm[j] = (j * 131) % K; h_d2[j] = (j & 2) ? 1.0f : -1.0f; }
+    }
+    popsieve_index h1_had = h1;
+    h1_had.use_hadamard = 1; h1_had.hadamard_block = h_blk; h1_had.hadamard_two_round = h_two;
+    h1_had.hadamard_d1 = h_d1.data();
+    h1_had.hadamard_perm = h_two ? h_perm.data() : nullptr;
+    h1_had.hadamard_d2   = h_two ? h_d2.data()   : nullptr;
+
+    popsieve_hip_index d1, d2, d1_had;
     PS_CHECK(popsieve_hip_upload_index(&h1, &d1));
     PS_CHECK(popsieve_hip_upload_index(&h2, &d2));
+    PS_CHECK(popsieve_hip_upload_index(&h1_had, &d1_had));
 
     size_t q8_bytes = (size_t)V * popsieve_row_bytes(POPSIEVE_DTYPE_Q8_0, K);
     void    * d_W_q8 = nullptr;
@@ -336,12 +439,13 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     printf("| ----------------------- | --------: | -----------: | -----------: | ---------: | ---------------: |\n");
 
     struct { const char * name; const popsieve_hip_index * idx; int ab; float sig; int mw; } cfgs[] = {
-        { "1b / 3b@3s / full",       &d1, 3, 3.0f, 0 },
-        { "1b / 4b@6s / full",       &d1, 4, 6.0f, 0 },
-        { "1b / 3b@3s / 50% dyn_x",  &d1, 3, 3.0f, n_words / 2 },
-        { "2b / 3b@3s / 50% dyn_x",  &d2, 3, 3.0f, n_words / 2 },
-        { "2b / 4b@6s / 50% dyn_x",  &d2, 4, 6.0f, n_words / 2 },
-        { "2b / 4b@6s / full",       &d2, 4, 6.0f, 0 },
+        { "1b / 3b@3s / full",       &d1,     3, 3.0f, 0 },
+        { "1b / 4b@6s / full",       &d1,     4, 6.0f, 0 },
+        { "1b-Had / 3b@3s / full",   &d1_had, 3, 3.0f, 0 },
+        { "1b-Had / 4b@4s / full",   &d1_had, 4, 4.0f, 0 },
+        { "1b / 3b@3s / 50% dyn_x",  &d1,     3, 3.0f, n_words / 2 },
+        { "2b / 4b@6s / 50% dyn_x",  &d2,     4, 6.0f, n_words / 2 },
+        { "2b / 4b@6s / full",       &d2,     4, 6.0f, 0 },
     };
 
     for (size_t ci = 0; ci < sizeof(cfgs)/sizeof(cfgs[0]); ++ci) {
@@ -393,6 +497,7 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     HIP_CHECK(hipFree(d_oi));
     popsieve_hip_free_index(&d1);
     popsieve_hip_free_index(&d2);
+    popsieve_hip_free_index(&d1_had);
     return 0;
 }
 

@@ -188,9 +188,25 @@ def test_gguf_safetensors_and_sharding() -> None:
         except ValueError:
             pass
 
-        # 4. End-to-end analyzer on GGUF v2 and sharded Safetensors
+        # 4. End-to-end analyzer on GGUF v2 (unrotated and native C Hadamard) and sharded Safetensors
         res_g = analyze_model(lib, gguf_v2, None, None, "peaked", 8, [1, 10], 7, quick=True)
         assert res_g["V"] == V and res_g["K"] == K and res_g["sweep"][0]["recalls"][1] == 1.0
+
+        res_h = analyze_model(lib, gguf_v2, None, None, "peaked", 8, [1, 10], 7, quick=True, use_hadamard=True)
+        assert res_h["V"] == V and res_h["K"] == K and res_h["use_hadamard"] is True
+        assert res_h["sweep"][0]["recalls"][1] == 1.0
+
+        # Native C library Hadamard index directly via PopSieveLib (peaked logits + 25x outlier spike)
+        with load_lm_head(gguf_v2) as h, lib.build_index(h, weight_bits=1, use_hadamard=True, hadamard_seed=0x12345678) as idx_h:
+            assert idx_h.use_hadamard is True
+            targets = np.array([13, 277, 519, 987], dtype=np.int32)
+            X_spike = 4.0 * W[targets] + rng.standard_normal((4, K)).astype(np.float32) * 0.5
+            X_spike[:, 0] = 25.0
+            cands = lib.shortlist(idx_h, X_spike, act_bits=3, clip_sigma=3.0, r_per_wave=2)
+            assert cands.shape == (4, 2 * idx_h.n_waves)
+            _, top_ids = lib.gather_rerank(h, X_spike, cands, k_max=10)
+            exact_top1 = np.argmax(X_spike @ W.T, axis=1)
+            assert np.all(top_ids[:, 0] == exact_top1), "Native Hadamard C99 top-1 mismatch"
 
         res_s = analyze_model(lib, idx_path, None, None, "peaked", 8, [1, 10], 7, quick=True)
         assert res_s["V"] == V and res_s["K"] == K and res_s["sweep"][0]["recalls"][1] == 1.0

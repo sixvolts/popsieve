@@ -602,6 +602,126 @@ static int test_edge_cases_and_validation(void) {
     return 0;
 }
 
+/* Test 6: Orthogonal Walsh-Hadamard rotation (single-round power-of-2 & 2-round block-Hadamard),
+ * dot-product preservation, outlier flattening, odd-K rejection, and Stage-1/2 end-to-end recall! */
+static int test_hadamard_rotation(void) {
+    /* Odd K with use_hadamard=1 must be rejected cleanly */
+    {
+        float w_odd[32 * 33] = {0};
+        popsieve_tensor t_odd = { w_odd, POPSIEVE_DTYPE_F32, 32, 33, 0 };
+        popsieve_config cfg = popsieve_default_config();
+        cfg.use_hadamard = 1;
+        popsieve_index idx_odd;
+        CHECK(popsieve_build_index(&t_odd, &cfg, &idx_odd) == POPSIEVE_ERR_UNSUPPORTED, "reject odd K hadamard");
+    }
+
+    int32_t ks[2] = { 256, 384 }; /* 256 = single-round pow2, 384 = 3*128 two-round block-Hadamard */
+    for (int ki = 0; ki < 2; ++ki) {
+        const int32_t V = 1024;
+        const int32_t K = ks[ki];
+        const int32_t N = 8;
+
+        float * W_data = (float *)malloc((size_t)V * (size_t)K * sizeof(float));
+        float * X_data = (float *)malloc((size_t)N * (size_t)K * sizeof(float));
+        CHECK(W_data && X_data, "alloc hadamard");
+        for (int32_t i = 0; i < V * K; ++i) W_data[i] = rng_normal() * 0.4f;
+        for (int32_t n = 0; n < N; ++n) {
+            int32_t tok = (int32_t)(rng_u32() % (uint32_t)V);
+            for (int32_t j = 0; j < K; ++j) {
+                X_data[n * K + j] = W_data[tok * K + j] * 0.45f + rng_normal() * 0.4f;
+            }
+            /* Inject huge 20x RMS outlier channel into X */
+            X_data[n * K + 0] += 20.0f;
+            W_data[tok * K + 0] += 2.0f;
+        }
+
+        popsieve_tensor tW = { W_data, POPSIEVE_DTYPE_F32, V, K, 0 };
+        popsieve_tensor tX = { X_data, POPSIEVE_DTYPE_F32, N, K, 0 };
+
+        popsieve_config cfg = popsieve_default_config();
+        cfg.weight_bits   = 1;
+        cfg.use_hadamard  = 1;
+        cfg.hadamard_seed = 42;
+        popsieve_index idx;
+        CHECK(popsieve_build_index(&tW, &cfg, &idx) == POPSIEVE_OK, "build hadamard index");
+        CHECK(idx.use_hadamard == 1, "use_hadamard set");
+        CHECK(idx.hadamard_two_round == (ki == 1 ? 1 : 0), "two_round flag");
+
+        /* Verify exact orthogonality (dot product preservation), multi-row OpenMP & in-place paths, and outlier flattening */
+        float * w0_rot  = (float *)malloc((size_t)K * sizeof(float));
+        float * x_rot_o = (float *)malloc((size_t)N * (size_t)K * sizeof(float));
+        float * x_rot_i = (float *)malloc((size_t)N * (size_t)K * sizeof(float));
+        CHECK(w0_rot && x_rot_o && x_rot_i, "alloc rot bufs");
+        CHECK(popsieve_hadamard_apply(&idx, W_data, w0_rot, 1) == POPSIEVE_OK, "hadamard_apply W0");
+        CHECK(popsieve_hadamard_apply(&idx, X_data, x_rot_o, N) == POPSIEVE_OK, "hadamard_apply X multi-row");
+        memcpy(x_rot_i, X_data, (size_t)N * (size_t)K * sizeof(float));
+        CHECK(popsieve_hadamard_apply(&idx, x_rot_i, x_rot_i, N) == POPSIEVE_OK, "hadamard_apply X in-place");
+        CHECK(memcmp(x_rot_o, x_rot_i, (size_t)N * (size_t)K * sizeof(float)) == 0, "hadamard in-place == out-of-place");
+        /* Partial overlap must be rejected cleanly */
+        CHECK(popsieve_hadamard_apply(&idx, x_rot_i, x_rot_i + 1, N - 1) == POPSIEVE_ERR_INVALID_ARG, "reject partial overlap");
+
+        double d_orig = 0.0, d_rot = 0.0;
+        float max_orig = 0.0f, max_rot = 0.0f;
+        for (int32_t j = 0; j < K; ++j) {
+            d_orig += (double)W_data[j] * (double)X_data[j];
+            d_rot  += (double)w0_rot[j] * (double)x_rot_o[j];
+            if (fabsf(X_data[j]) > max_orig) max_orig = fabsf(X_data[j]);
+            if (fabsf(x_rot_o[j]) > max_rot) max_rot  = fabsf(x_rot_o[j]);
+        }
+        CHECK(fabs(d_orig - d_rot) < 1e-3 * (1.0 + fabs(d_orig)), "hadamard exact dot preservation");
+        CHECK(max_rot < 0.5f * max_orig, "hadamard flattens 20x outlier spike");
+        free(w0_rot); free(x_rot_o); free(x_rot_i);
+
+        /* Verify popsieve_base_approx with Hadamard index */
+        float * base_z = (float *)malloc((size_t)N * (size_t)idx.V_pad * sizeof(float));
+        CHECK(base_z != NULL, "alloc base_z");
+        popsieve_tensor t_base = { base_z, POPSIEVE_DTYPE_F32, N, idx.V_pad, 0 };
+        CHECK(popsieve_base_approx(&idx, &tX, 3, 3.0f, &t_base, NULL) == POPSIEVE_OK, "hadamard base_approx");
+        free(base_z);
+
+        /* Negative validation: non-pow2 hadamard_block & OOB perm must be rejected */
+        if (ki == 1) {
+            popsieve_index bad_idx = idx;
+            bad_idx.hadamard_block = 6;
+            float dummy_out[384];
+            CHECK(popsieve_hadamard_apply(&bad_idx, X_data, dummy_out, 1) == POPSIEVE_ERR_INVALID_ARG, "reject non-pow2 block");
+            int32_t orig_p = idx.hadamard_perm[0];
+            idx.hadamard_perm[0] = K;
+            CHECK(popsieve_hadamard_apply(&idx, X_data, dummy_out, 1) == POPSIEVE_ERR_INVALID_ARG, "reject OOB perm");
+            idx.hadamard_perm[0] = orig_p;
+        }
+
+        /* Verify end-to-end Stage 1 (rotated) + Stage 2 (unmodified original W & X) exact top-1 */
+        int32_t M = 2 * idx.n_waves;
+        int32_t * cids = (int32_t *)malloc((size_t)N * (size_t)M * sizeof(int32_t));
+        popsieve_tensor t_cids = { cids, POPSIEVE_DTYPE_I32, N, M, 0 };
+        popsieve_shortlist_params p = popsieve_default_shortlist_params();
+        p.act_bits   = 4;
+        p.clip_sigma = 4.0f;
+        CHECK(popsieve_shortlist(&idx, &tX, &p, &t_cids, NULL) == POPSIEVE_OK, "hadamard shortlist");
+
+        float   ref_l[8], got_l[8];
+        int32_t ref_i[8], got_i[8];
+        popsieve_tensor t_rl = { ref_l, POPSIEVE_DTYPE_F32, N, 1, 0 };
+        popsieve_tensor t_ri = { ref_i, POPSIEVE_DTYPE_I32, N, 1, 0 };
+        popsieve_tensor t_gl = { got_l, POPSIEVE_DTYPE_F32, N, 1, 0 };
+        popsieve_tensor t_gi = { got_i, POPSIEVE_DTYPE_I32, N, 1, 0 };
+        CHECK(popsieve_full_gemv_topk(&tW, &tX, NULL, 1, NULL, &t_rl, &t_ri) == POPSIEVE_OK, "ref top1");
+        CHECK(popsieve_gather_rerank(&tW, &tX, &t_cids, NULL, 1, NULL, &t_gl, &t_gi, NULL) == POPSIEVE_OK, "hadamard rerank");
+
+        for (int32_t n = 0; n < N; ++n) {
+            CHECK(got_i[n] == ref_i[n], "hadamard top-1 exact hit");
+            CHECK(fabsf(got_l[n] - ref_l[n]) < 1e-4f, "hadamard Stage-2 exact logit");
+        }
+
+        free(cids);
+        popsieve_free_index(&idx);
+        free(W_data); free(X_data);
+    }
+    printf("PASS: test_hadamard_rotation (pow2 K=256, 2-round K=384, orthogonality, outlier flattening, Stage-2 parity)\n");
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_bitwise_exactness();
@@ -609,6 +729,7 @@ int main(void) {
     rc |= test_end_to_end_recall_and_features();
     rc |= test_joint_additive_head();
     rc |= test_edge_cases_and_validation();
+    rc |= test_hadamard_rotation();
     if (rc == 0) {
         printf("\nALL POPSIEVE C99 TESTS PASSED!\n");
     }

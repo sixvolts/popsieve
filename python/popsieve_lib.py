@@ -37,6 +37,8 @@ class _PopSieveConfig(ctypes.Structure):
         ("tile_rows", ctypes.c_int32),
         ("v_limit", ctypes.c_int32),
         ("two_bit_tau_ratio", ctypes.c_float),
+        ("use_hadamard", ctypes.c_int32),
+        ("hadamard_seed", ctypes.c_uint64),
     ]
 
 
@@ -74,6 +76,12 @@ class _PopSieveIndex(ctypes.Structure):
         ("mag_table", ctypes.POINTER(ctypes.c_uint32)),
         ("word_w_energy", ctypes.POINTER(ctypes.c_float)),
         ("static_word_order", ctypes.POINTER(ctypes.c_int32)),
+        ("use_hadamard", ctypes.c_int32),
+        ("hadamard_block", ctypes.c_int32),
+        ("hadamard_two_round", ctypes.c_int32),
+        ("hadamard_d1", ctypes.POINTER(ctypes.c_float)),
+        ("hadamard_perm", ctypes.POINTER(ctypes.c_int32)),
+        ("hadamard_d2", ctypes.POINTER(ctypes.c_float)),
         ("row_norm_mean", ctypes.c_float),
         ("row_norm_cv", ctypes.c_float),
         ("weight_kurtosis", ctypes.c_float),
@@ -134,6 +142,10 @@ class IndexHandle:
     def weight_bits(self) -> int: return int(self._c.weight_bits)
     @property
     def index_bytes(self) -> int: return int(self._c.index_bytes)
+    @property
+    def use_hadamard(self) -> bool: return bool(self._c.use_hadamard)
+    @property
+    def hadamard_block(self) -> int: return int(self._c.hadamard_block)
     @property
     def row_norm_mean(self) -> float: return float(self._c.row_norm_mean)
     @property
@@ -230,6 +242,8 @@ class PopSieveLib:
         tile_rows: int = 256,
         v_limit: int = 0,
         tau_ratio: float = 1.2302,
+        use_hadamard: bool = False,
+        hadamard_seed: int = 0,
     ) -> IndexHandle:
         t_w, _keep = _head_to_tensor(head)
         cfg = _PopSieveConfig(
@@ -237,6 +251,8 @@ class PopSieveLib:
             tile_rows=tile_rows,
             v_limit=v_limit,
             two_bit_tau_ratio=tau_ratio,
+            use_hadamard=1 if use_hadamard else 0,
+            hadamard_seed=hadamard_seed,
         )
         c_idx = _PopSieveIndex()
         rc = self._cdll.popsieve_build_index(ctypes.byref(t_w), ctypes.byref(cfg), ctypes.byref(c_idx))

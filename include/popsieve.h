@@ -59,10 +59,12 @@ typedef struct popsieve_tensor {
 } popsieve_tensor;
 
 typedef struct popsieve_config {
-    int32_t weight_bits;       /* 1 (sign) or 2 (symmetric odd {-3,-1,+1,+3}); 0 -> 1 */
-    int32_t tile_rows;         /* Wave/tile group size (power of 2, 32..1024); 0 -> 256 */
-    int32_t v_limit;           /* Active vocab upper bound (0 -> W->rows) */
-    float   two_bit_tau_ratio; /* 2-bit threshold / mean(|w|); <=0 -> 1.2302f (Lloyd-Max) */
+    int32_t  weight_bits;       /* 1 (sign) or 2 (symmetric odd {-3,-1,+1,+3}); 0 -> 1 */
+    int32_t  tile_rows;         /* Wave/tile group size (power of 2, 32..1024); 0 -> 256 */
+    int32_t  v_limit;           /* Active vocab upper bound (0 -> W->rows) */
+    float    two_bit_tau_ratio; /* 2-bit threshold / mean(|w|); <=0 -> 1.2302f (Lloyd-Max) */
+    int32_t  use_hadamard;      /* 0 = unrotated (default), 1 = orthogonal Walsh-Hadamard rotation */
+    uint64_t hadamard_seed;     /* PRNG seed for Hadamard signs/perm; 0 -> deterministic default */
 } popsieve_config;
 
 typedef struct popsieve_shortlist_params {
@@ -106,6 +108,14 @@ typedef struct popsieve_index {
     /* Load-time static weight energy per 32-dim word (mean-normalized) & descending order */
     float    * word_w_energy;     /* [n_words] */
     int32_t  * static_word_order; /* [n_words] */
+
+    /* Optional orthogonal Walsh-Hadamard rotation (NULL when use_hadamard == 0) */
+    int32_t   use_hadamard;
+    int32_t   hadamard_block;     /* Largest power-of-2 dividing K */
+    int32_t   hadamard_two_round; /* 1 when hadamard_block < K (2-round block-Hadamard + perm) */
+    float   * hadamard_d1;        /* [K] +/-1 signs for round 1 */
+    int32_t * hadamard_perm;      /* [K] inter-round permutation (NULL if single-round) */
+    float   * hadamard_d2;        /* [K] +/-1 signs for round 2 (NULL if single-round) */
 
     /* Diagnostics computed during index build */
     float row_norm_mean;   /* Mean of per-row L1 mean magnitude */
@@ -223,6 +233,15 @@ POPSIEVE_API popsieve_status popsieve_dequant_rows(
     const int32_t       * row_ids,
     int32_t               n_rows,
     float               * out_f32);
+
+/* Utility: apply the index's orthogonal Walsh-Hadamard rotation to n_rows F32 vectors [n_rows, K].
+ * Works both out-of-place and in-place (in_vec == out_vec). Copies unchanged if !index->use_hadamard.
+ */
+POPSIEVE_API popsieve_status popsieve_hadamard_apply(
+    const popsieve_index * index,
+    const float          * in_vec,
+    float                * out_vec,
+    int32_t                n_rows);
 
 #ifdef __cplusplus
 }

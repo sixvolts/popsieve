@@ -86,7 +86,7 @@ python3 tests/test_python.py
 
 # 2. Analyze any local GGUF (single or split) or Safetensors LM head
 python3 python/popsieve_analyze.py --quick /path/to/model.gguf
-python3 python/popsieve_analyze.py --quick /path/to/model.gguf --activations hidden_states.npy
+python3 python/popsieve_analyze.py --quick --hadamard /path/to/model.gguf --activations hidden_states.npy
 ```
 
 ---
@@ -94,9 +94,9 @@ python3 python/popsieve_analyze.py --quick /path/to/model.gguf --activations hid
 ## Roadmap
 
 - [x] High-level overview (`README.md`) & technical deep dive ([`docs/deepdive.md`](docs/deepdive.md))
-- [x] **Portable Reference & Simulator (`include/`, `reference/`, `python/`):** C99 reference library (`F32`/`F16`/`BF16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`), unit tests, and zero-dependency GGUF/Safetensors recall@k + bandwidth analyzer across 1b/2b weights and 1b–4b activations
-- [x] **Multi-Backend PoCs (`backends/`):** Standalone **x86-64 AVX2 / ARM64 NEON CPU SIMD** and **AMD ROCm/HIP** (`gfx1030` & `gfx906`) bit-exact PoCs & microbenchmarks *(CUDA / Metal / Vulkan ports planned)*
-- [x] **Cross-Model & Real-Activation Study ([`benchmarks/`](benchmarks/README.md)):** Real pre-LM-head activation analysis on Inkling-2-Mini & Qwen4-35B-A3B (`dynamic_x` vs. `static_w`, `2b × 50% dynamic_x` Pareto win, `4b @ 6σ` outlier headroom) + 7-model archetype survey & CPU/GPU silicon timings
+- [x] **Portable Reference & Simulator (`include/`, `reference/`, `python/`):** C99 reference library (`F32`/`F16`/`BF16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`) with native orthogonal Fast Walsh-Hadamard rotation (`use_hadamard`), unit tests, and zero-dependency GGUF/Safetensors recall@k + bandwidth analyzer across 1b/2b weights and 1b–4b activations
+- [x] **Multi-Backend PoCs (`backends/`):** Standalone **x86-64 AVX2 / ARM64 NEON CPU SIMD** and **AMD ROCm/HIP** (`gfx1030` & `gfx906`) bit-exact PoCs (including in-LDS GPU FWHT) & microbenchmarks *(CUDA / Metal / Vulkan ports planned)*
+- [x] **Cross-Model, Hadamard & Literature Baseline Study ([`benchmarks/`](benchmarks/README.md)):** Real pre-LM-head activation analysis on Inkling-2-Mini & Qwen4-35B-A3B, native Hadamard 1-bit (`99.6–99.7% R@16` at half the VRAM & 16–31% faster than 2-bit full), byte-matched literature baselines (SVD-Softmax, Cluster Routing, Static Pruning), 7-model archetype survey, and CPU/GPU silicon timings
 
 ---
 

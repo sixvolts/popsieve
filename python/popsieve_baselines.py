@@ -115,8 +115,10 @@ class OrthogonalHadamard:
         if K <= 0:
             raise ValueError(f"K must be > 0, got {K}")
         self.K = K
-        # Largest power of 2 dividing K
+        # Largest power of 2 dividing K, capped at 8192 to match C99/HIP 32 KiB GPU LDS limit
         block = K & -K
+        while block > 8192:
+            block >>= 1
         self.block = block
         self.two_round = (block < K)
         rng = np.random.default_rng(seed)
@@ -154,7 +156,10 @@ def _build_index_from_f32(lib: PopSieveLib, W_f32: np.ndarray, weight_bits: int)
     W_c = np.ascontiguousarray(W_f32, dtype=np.float32)
     V, K = W_c.shape
     t_w = _PopSieveTensor(ctypes.c_void_p(int(W_c.ctypes.data)), POPSIEVE_DTYPE_F32, V, K, 0)
-    cfg = _PopSieveConfig(weight_bits=weight_bits, tile_rows=256, v_limit=0, two_bit_tau_ratio=1.2302)
+    cfg = _PopSieveConfig(
+        weight_bits=weight_bits, tile_rows=256, v_limit=0,
+        two_bit_tau_ratio=1.2302, use_hadamard=0, hadamard_seed=0,
+    )
     c_idx = _PopSieveIndex()
     rc = lib._cdll.popsieve_build_index(ctypes.byref(t_w), ctypes.byref(cfg), ctypes.byref(c_idx))
     lib._check(rc, "build_index(f32)")

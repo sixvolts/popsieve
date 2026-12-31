@@ -461,6 +461,14 @@ popsieve_status popsieve_shortlist_cpu_simd(
         int32_t n_chunk = (N - n0 < chunk_cap) ? (N - n0) : chunk_cap;
         for (int32_t c = 0; c < n_chunk; ++c) {
             popsieve_dequant_row(simd_row_ptr(X, n0 + c), X->dtype, K, x_buf);
+            if (index->use_hadamard) {
+                popsieve_status hst = popsieve_hadamard_apply(index, x_buf, x_buf, 1);
+                if (hst != POPSIEVE_OK) {
+                    free(x_buf); free(chunk_x_inv); free(chunk_deltas);
+                    free(chunk_we); free(active_words); free(ws);
+                    return hst;
+                }
+            }
             simd_quantize_act_row(
                 x_buf, K, n_words, params.act_bits, params.clip_sigma,
                 chunk_x_inv + (size_t)c * (size_t)params.act_bits * (size_t)n_words,

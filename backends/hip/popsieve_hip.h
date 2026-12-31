@@ -24,6 +24,16 @@ typedef struct popsieve_hip_index {
     float    * d_word_w_energy;
     int32_t  * d_static_word_order;
 
+    /* Optional orthogonal Walsh-Hadamard rotation on GPU (NULL when use_hadamard == 0) */
+    int32_t    use_hadamard;
+    int32_t    hadamard_block;
+    int32_t    hadamard_two_round;
+    float    * d_hadamard_d1;
+    int32_t  * d_hadamard_perm;
+    float    * d_hadamard_d2;
+    float    * d_x_rot;        /* [8 * K] rotated activation scratch */
+    float    * d_x_rot_tmp;    /* [8 * K] intermediate scratch when two_round == 1 */
+
     /* Scratch buffers for zero-alloc per-step Stage-1 prep (up to 8-row micro-batch) */
     uint32_t * d_x_inv;        /* [8 * 4 * n_words] */
     float    * d_deltas;       /* [8] */

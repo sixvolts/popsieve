@@ -67,42 +67,59 @@ To avoid synthetic-probe bias, we captured unmodified pre-LM-head hidden states 
 
 ---
 
-## 3. Standalone Backend Silicon Benchmarks (Phase 3 PoCs)
+## 3. Standalone Backend Silicon Benchmarks (Phase 3 PoCs + Native Hadamard)
 
-All backends verified **100% bit-exact** against the C99 reference `libpopsieve` across `1b/2b` weights, `2..4b` activations, `full`/`dynamic_x`/`static_w`/`hybrid` energy modes, multi-chunk `N=11`, `r=1,2`, `K=173`, `Q8_0` & `F32` Stage-2 gather, and `NaN`/zero/OOB-ID edge cases.
+All backends verified **100% bit-exact** against the C99 reference `libpopsieve` across `1b/2b` weights, `2..4b` activations, `full`/`dynamic_x`/`static_w`/`hybrid` energy modes, native randomized Fast Walsh-Hadamard rotation (`1b-Had`, 1-round & 2-round FWHT up to `K=16,384`), multi-chunk `N=11`, `r=1,2`, `K=173`, `Q8_0` & `F32` Stage-2 gather, and `NaN`/zero/OOB-ID edge cases.
 
-### AMD Radeon Pro V620 (`gfx1030`, 32 GiB GDDR6, 128 MB Infinity Cache, Wave32) — `N = 1`
-| Model Shape (`Q8_0` Head) | Config | S1 Bytes | Stage 1 (µs) | Stage 2 (µs) | Total (µs) | S1 Eff BW |
+### AMD Radeon Pro V620 (`gfx1030`, 32 GiB GDDR6, 128 MB Infinity Cache, Wave32) — `N = 1` & `N = 8`
+| Model Shape (`Q8_0` Head) | Config | S1 Bytes | `N = 1` S1 (µs) | `N = 1` S2 (µs) | `N = 1` Total (µs) | `N = 8` Total (µs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 3b@3s / full` | 56.0 MiB | 98.7 | 66.8 | **165.4** | 595.5 GB/s |
-| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 4b@6s / full` | 56.0 MiB | 103.1 | 66.5 | **169.5** | 570.0 GB/s |
-| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 3b@3s / 50% dyn_x` | 28.4 MiB | 74.8 | 66.6 | **141.5** | 397.9 GB/s |
-| Inkling-2-Mini (201k × 2304, 469 MiB) | **`2b / 4b@6s / 50% dyn_x`** | **56.8 MiB** | **96.9** | **67.2** | **164.1** | **614.6 GB/s** |
-| Inkling-2-Mini (201k × 2304, 469 MiB) | `2b / 4b@6s / full` | 112.1 MiB | 144.9 | 67.3 | **212.2** | 811.1 GB/s |
-| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `1b / 3b@3s / full` | 61.6 MiB | 106.6 | 71.0 | **177.6** | 605.6 GB/s |
-| Qwen4-35B-A3B (248k × 2048, 515 MiB) | **`1b / 4b@6s / full`** | **61.6 MiB** | **109.1** | **70.7** | **179.8** | **591.6 GB/s** |
-| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `2b / 4b@6s / 50% dyn_x` | 62.5 MiB | 103.1 | 71.7 | **174.7** | 636.0 GB/s |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 3b@3s / full` | 56.0 MiB | 98.7 | 66.6 | **165.2** | 498.1 |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 4b@6s / full` | 56.0 MiB | 103.1 | 66.5 | **169.7** | 559.5 |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | **`1b-Had / 3b@3s / full`** | **56.0 MiB** | **106.2** | **66.3** | **172.5** | **503.4** |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | **`1b-Had / 4b@4s / full`** | **56.0 MiB** | **111.5** | **66.9** | **178.4** | **563.8** |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 3b@3s / 50% dyn_x` | 28.4 MiB | 75.2 | 67.1 | **142.4** | 397.0 |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `2b / 4b@6s / 50% dyn_x` | 56.8 MiB | 97.1 | 67.0 | **164.1** | 505.3 |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `2b / 4b@6s / full` | 112.1 MiB | 144.8 | 67.4 | **212.2** | 727.4 |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `1b / 3b@3s / full` | 61.6 MiB | 106.9 | 71.0 | **177.8** | 521.7 |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `1b / 4b@6s / full` | 61.6 MiB | 109.2 | 70.6 | **179.8** | 587.3 |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | **`1b-Had / 3b@3s / full`** | **61.6 MiB** | **114.1** | **71.0** | **185.1** | **526.4** |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | **`1b-Had / 4b@4s / full`** | **61.6 MiB** | **116.9** | **71.0** | **188.0** | **591.2** |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `2b / 4b@6s / 50% dyn_x` | 62.5 MiB | 103.2 | 71.4 | **174.6** | 528.8 |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `2b / 4b@6s / full` | 123.1 MiB | 199.4 | 72.3 | **271.7** | 775.5 |
+
+> **Hadamard GPU Cost:** On V620, the in-LDS FWHT kernel adds only **`+7.2–7.5 µs`** at `N = 1` (and **`+4.7–5.3 µs` across all 8 rows** at `N = 8`, `<0.7 µs/row`). Because rotated 1-bit (`1b-Had`) beats unrotated 2-bit full on recall (`99.6%` vs `97.5% R@16` on Inkling-2), it delivers **higher recall while running 16%–31% faster (`178.4` vs `212.2 µs` on Inkling, `188.0` vs `271.7 µs` on Qwen4) at half the VRAM**.
 
 ### AMD Instinct MI50 (`gfx906`, 32 GiB HBM2, Wave64) — `N = 1` & `N = 8`
 | Model Shape (`Q8_0` Head) | Config | `N = 1` Total (µs) | `N = 8` Total (µs) |
 | --- | --- | ---: | ---: |
-| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / full` | 305.1 *(174.3 S1 + 130.8 S2)* | 1221.6 *(965.6 + 256.1)* |
-| Inkling-2-Mini (201k × 2304) | `1b / 4b@6s / full` | 309.2 *(182.6 S1 + 126.6 S2)* | 1372.5 *(1119.0 + 253.4)* |
-| Inkling-2-Mini (201k × 2304) | **`2b / 4b@6s / 50% dyn_x`** | **283.8** *(157.1 S1 + 126.7 S2)* | **1084.3** *(830.2 + 254.2)* |
-| Inkling-2-Mini (201k × 2304) | `2b / 4b@6s / full` | 367.9 *(241.0 S1 + 126.9 S2)* | 1733.4 *(1477.3 + 256.0)* |
-| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / full` | 324.9 *(182.4 S1 + 142.5 S2)* | 1266.6 *(999.0 + 267.6)* |
-| Qwen4-35B-A3B (248k × 2048) | **`1b / 4b@6s / full`** | **327.7** *(190.1 S1 + 137.6 S2)* | **1414.8** *(1144.7 + 270.1)* |
-| Qwen4-35B-A3B (248k × 2048) | `2b / 4b@6s / 50% dyn_x` | 303.5 *(165.9 S1 + 137.6 S2)* | 1124.7 *(861.4 + 263.3)* |
+| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / full` | 310.1 *(174.7 S1 + 135.3 S2)* | 1227.5 *(966.8 + 260.7)* |
+| Inkling-2-Mini (201k × 2304) | `1b / 4b@6s / full` | 313.1 *(182.5 S1 + 130.6 S2)* | 1381.2 *(1119.3 + 261.9)* |
+| Inkling-2-Mini (201k × 2304) | **`1b-Had / 3b@3s / full`** | **305.2** *(174.5 S1 + 130.7 S2)* | **1219.2** *(958.9 + 260.3)* |
+| Inkling-2-Mini (201k × 2304) | **`1b-Had / 4b@4s / full`** | **319.3** *(188.9 S1 + 130.5 S2)* | **1372.3** *(1112.9 + 259.4)* |
+| Inkling-2-Mini (201k × 2304) | `2b / 4b@6s / 50% dyn_x` | 287.7 *(157.4 S1 + 130.3 S2)* | 1091.0 *(830.7 + 260.4)* |
+| Inkling-2-Mini (201k × 2304) | `2b / 4b@6s / full` | 372.0 *(240.9 S1 + 131.1 S2)* | 1738.5 *(1477.4 + 261.2)* |
+| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / full` | 328.7 *(182.2 S1 + 146.5 S2)* | 1272.3 *(997.7 + 274.6)* |
+| Qwen4-35B-A3B (248k × 2048) | `1b / 4b@6s / full` | 332.2 *(190.2 S1 + 142.1 S2)* | 1418.7 *(1144.5 + 274.2)* |
+| Qwen4-35B-A3B (248k × 2048) | **`1b-Had / 3b@3s / full`** | **327.4** *(185.5 S1 + 142.0 S2)* | **1268.0** *(993.2 + 274.9)* |
+| Qwen4-35B-A3B (248k × 2048) | **`1b-Had / 4b@4s / full`** | **341.6** *(199.4 S1 + 142.2 S2)* | **1417.6** *(1142.0 + 275.6)* |
+| Qwen4-35B-A3B (248k × 2048) | `2b / 4b@6s / 50% dyn_x` | 309.0 *(167.0 S1 + 141.9 S2)* | 1138.4 *(862.6 + 275.9)* |
+| Qwen4-35B-A3B (248k × 2048) | `2b / 4b@6s / full` | 400.7 *(258.6 S1 + 142.1 S2)* | 1744.7 *(1470.3 + 274.4)* |
 
 ### Desktop CPU: AMD Ryzen 7 5800XT (8C/16T, AVX2 `VPSHUFB` Popcount, 32 MiB L3) — Stage 1 Only
 | Model Shape | Config | C99 Ref (`N=1`) | AVX2 SIMD (`N=1`) | Speedup | Eff BW (`N=1`) | AVX2 (`N=8`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / full` | 6.76 ms | **1.68 ms** | 4.02x | 34.9 GB/s | 6.22 ms *(4.32x)* |
-| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / 50% dyn_x` | 2.17 ms | **0.49 ms** | 4.43x | **60.7 GB/s** *(L3)* | 3.36 ms *(5.17x)* |
-| Inkling-2-Mini (201k × 2304) | **`2b / 4b@6s / 50% dyn_x`** | 4.67 ms | **1.61 ms** | 2.90x | **37.0 GB/s** | 7.52 ms *(5.01x)* |
-| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / full` | 3.90 ms | **1.84 ms** | 2.12x | 35.1 GB/s | — |
-| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / 50% dyn_x` | 2.45 ms | **0.53 ms** | 4.58x | **61.4 GB/s** *(L3)* | — |
-| Qwen4-35B-A3B (248k × 2048) | `2b / 4b@6s / 50% dyn_x` | 5.18 ms | **1.76 ms** | 2.94x | 37.2 GB/s | — |
+| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / full` | 3.51 ms | **1.76 ms** | 2.00x | 33.4 GB/s | 6.23 ms *(4.29x)* |
+| Inkling-2-Mini (201k × 2304) | **`1b-Had / 3b@3s / full`** | 3.54 ms | **1.67 ms** | 2.12x | **35.3 GB/s** | **6.27 ms** *(4.35x)* |
+| Inkling-2-Mini (201k × 2304) | **`1b-Had / 4b@4s / full`** | 4.29 ms | **1.90 ms** | 2.26x | 31.0 GB/s | 7.64 ms *(4.16x)* |
+| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / 50% dyn_x` | 2.25 ms | **0.55 ms** | 4.06x | **53.8 GB/s** *(L3)* | 3.42 ms *(5.13x)* |
+| Inkling-2-Mini (201k × 2304) | `2b / 4b@6s / 50% dyn_x` | 4.62 ms | **1.94 ms** | 2.38x | 30.7 GB/s | 7.69 ms *(4.79x)* |
+| Inkling-2-Mini (201k × 2304) | `2b / 4b@6s / full` | 9.43 ms | **2.92 ms** | 3.23x | 40.2 GB/s | 13.82 ms *(5.28x)* |
+| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / full` | 3.90 ms | **1.85 ms** | 2.10x | 34.8 GB/s | — |
+| Qwen4-35B-A3B (248k × 2048) | **`1b-Had / 3b@3s / full`** | 3.90 ms | **1.92 ms** | 2.03x | 33.6 GB/s | — |
+| Qwen4-35B-A3B (248k × 2048) | **`1b-Had / 4b@4s / full`** | 4.68 ms | **2.10 ms** | 2.23x | 30.7 GB/s | — |
+| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / 50% dyn_x` | 2.56 ms | **0.54 ms** | 4.77x | **61.2 GB/s** *(L3)* | — |
+| Qwen4-35B-A3B (248k × 2048) | `2b / 4b@6s / full` | 10.23 ms | **3.29 ms** | 3.11x | 39.3 GB/s | — |
 
 ---
 
@@ -124,7 +141,7 @@ All backends verified **100% bit-exact** against the C99 reference `libpopsieve`
 
 Using the exact same real pre-LM-head activations (`inkling2_hidden.npy` `N=321`, `qwen4_hidden.npy` `N=302`), [`python/popsieve_baselines.py`](../python/popsieve_baselines.py) tests two questions from our literature review:
 1. **Does an exact orthogonal Walsh-Hadamard rotation (`Q^T Q = I`, à la RaBitQ / QJL) let rotated 1-bit beat unrotated 2-bit?**
-   - **Yes — decisively.** Rotating `W` once at load time and `x` on the fly (only $O(K \log K)$, ~2 µs on GPU; Stage 2 still uses unmodified `W` and `x`) collapses real activation outlier ratios from **10.72× → 3.62×** (Inkling-2-Mini, 2-round `256`-block FWHT) and **12.11× → 3.54×** (Qwen4-35B-A3B, full `2048`-dim FWHT).
+   - **Yes — decisively.** Rotating `W` once at load time and `x` on the fly (only $O(K \log K)$, ~7 µs on V620 at `N = 1` and `<1 µs/row` at `N = 8`; Stage 2 still uses unmodified `W` and `x`) collapses real activation outlier ratios from **10.72× → 3.62×** (Inkling-2-Mini, 2-round `256`-block FWHT) and **12.11× → 3.54×** (Qwen4-35B-A3B, full `2048`-dim FWHT).
    - On Inkling-2-Mini, **Hadamard-rotated 1-bit (`59.7 MiB`)** jumps from `90.3% → 99.6% R@16` and `85.3% → 98.5% R@40` — **beating unrotated 2-bit full (`115.7 MiB`, `97.5% R@16 / 95.9% R@40`) at half the memory and half the bandwidth**.
    - On Qwen4-35B-A3B, **Hadamard-rotated 1-bit (`64.7 MiB`)** reaches **`100.0% R@1 / 99.7% R@16 / 99.2% R@40`**. At 50% channel skipping (`34.4 MiB`), unrotated `dynamic_x` beats rotated `dynamic_x` (`95.6%` vs `94.1% R@16`) because rotation flattens channel energy skew — confirming the theoretical tradeoff between rotation (best at full `K`) and dynamic plane skipping (best when streaming a sub-50% slice of very wide `K`). *(Note: on Inkling-2-Mini, where unrotated 1-bit suffers more from activation outliers, rotated 50% `dyn_x` still beats unrotated 50% `dyn_x` by +12.5 pp R@16: `93.7%` vs `81.2%`.)*
 2. **How does PopSieve compare to byte-matched literature Stage-1 baselines?**

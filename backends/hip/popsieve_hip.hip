@@ -16,6 +16,53 @@ static inline __device__ float hip_fp16_bits_to_f32(uint16_t h) {
     return __half2float(hv);
 }
 
+/* Kernel 0: Exact orthogonal block-FWHT in LDS (grid=(n_chunk, K/block), block=(256)).
+ * Dynamic LDS = block * sizeof(float) (<= 32 KiB for block <= 8192).
+ * When perm == nullptr (round 1): loads in[c*K + base + i] * d[base + i].
+ * When perm != nullptr (round 2): loads in[c*K + perm[base + i]] * d[base + i].
+ */
+__global__ void k_popsieve_fwht_pass(
+    const float   * __restrict__ in_x,
+    float         * __restrict__ out_x,
+    const float   * __restrict__ d_signs,
+    const int32_t * __restrict__ perm,
+    int32_t                      K,
+    int32_t                      block_sz) {
+    extern __shared__ float s_x[];
+    const int c    = (int)blockIdx.x;
+    const int blk  = (int)blockIdx.y;
+    const int tid  = (int)threadIdx.x;
+    const int base = blk * block_sz;
+    const float * src_row = in_x + (size_t)c * (size_t)K;
+    float       * dst_row = out_x + (size_t)c * (size_t)K;
+
+    for (int i = tid; i < block_sz; i += 256) {
+        int g = base + i;
+        int src_idx = perm ? perm[g] : g;
+        s_x[i] = src_row[src_idx] * d_signs[g];
+    }
+    __syncthreads();
+
+    const int n_pairs = block_sz >> 1;
+    for (int h = 1; h < block_sz; h <<= 1) {
+        const int mask = h - 1;
+        for (int p = tid; p < n_pairs; p += 256) {
+            const int i0 = ((p & ~mask) << 1) | (p & mask);
+            const int i1 = i0 | h;
+            const float u = s_x[i0];
+            const float v = s_x[i1];
+            s_x[i0] = u + v;
+            s_x[i1] = u - v;
+        }
+        __syncthreads();
+    }
+
+    const float inv_sqrt = 1.0f / sqrtf((float)block_sz);
+    for (int i = tid; i < block_sz; i += 256) {
+        dst_row[base + i] = s_x[i] * inv_sqrt;
+    }
+}
+
 /* Kernel 1: Quantize up to N_chunk <= 8 activation rows into pre-inverted bitplanes
  * and select top-n_active words (dynamic_x / static_w / hybrid / full).
  * Launched with grid=(1), block=(256).
@@ -512,26 +559,60 @@ extern "C" popsieve_status popsieve_hip_upload_index(
     }
     if (host_idx->weight_bits != 1 && host_idx->weight_bits != 2) return POPSIEVE_ERR_INVALID_ARG;
     if (host_idx->weight_bits == 2 && !host_idx->mag_table) return POPSIEVE_ERR_INVALID_ARG;
-    if (host_idx->V <= 0 || host_idx->K <= 0 || host_idx->n_words <= 0 || host_idx->n_waves <= 0) {
+    if (host_idx->V <= 0 || host_idx->K <= 0 || host_idx->K > INT32_MAX - 31 ||
+        host_idx->n_words <= 0 || host_idx->n_waves <= 0) {
         return POPSIEVE_ERR_SHAPE;
     }
+    if (host_idx->n_words != (host_idx->K + 31) / 32) return POPSIEVE_ERR_SHAPE;
     if (host_idx->V_limit <= 0 || host_idx->V_limit > host_idx->V) return POPSIEVE_ERR_INVALID_ARG;
     if (host_idx->tile_rows != POPSIEVE_HIP_TILE_ROWS) return POPSIEVE_ERR_UNSUPPORTED;
     if (host_idx->n_words > POPSIEVE_HIP_MAX_WORDS) return POPSIEVE_ERR_UNSUPPORTED;
     if ((int64_t)host_idx->n_waves * (int64_t)host_idx->tile_rows > (int64_t)host_idx->V_pad) {
         return POPSIEVE_ERR_SHAPE;
     }
+    if (host_idx->use_hadamard != 0 && host_idx->use_hadamard != 1) {
+        return POPSIEVE_ERR_INVALID_ARG;
+    }
+    if (host_idx->use_hadamard) {
+        if (!host_idx->hadamard_d1 || host_idx->hadamard_block < 2 ||
+            host_idx->hadamard_block > 8192 ||
+            (host_idx->hadamard_block & (host_idx->hadamard_block - 1)) != 0 ||
+            (host_idx->K % host_idx->hadamard_block) != 0) {
+            return POPSIEVE_ERR_INVALID_ARG;
+        }
+        int32_t expected_two = (host_idx->hadamard_block < host_idx->K) ? 1 : 0;
+        if (host_idx->hadamard_two_round != expected_two) {
+            return POPSIEVE_ERR_INVALID_ARG;
+        }
+        for (int32_t j = 0; j < host_idx->K; ++j) {
+            if (!std::isfinite(host_idx->hadamard_d1[j])) return POPSIEVE_ERR_INVALID_ARG;
+        }
+        if (host_idx->hadamard_two_round) {
+            if (!host_idx->hadamard_perm || !host_idx->hadamard_d2) {
+                return POPSIEVE_ERR_INVALID_ARG;
+            }
+            for (int32_t j = 0; j < host_idx->K; ++j) {
+                int32_t pj = host_idx->hadamard_perm[j];
+                if (pj < 0 || pj >= host_idx->K || !std::isfinite(host_idx->hadamard_d2[j])) {
+                    return POPSIEVE_ERR_INVALID_ARG;
+                }
+            }
+        }
+    }
 
     memset(out_dev, 0, sizeof(*out_dev));
-    out_dev->V           = host_idx->V;
-    out_dev->V_limit     = host_idx->V_limit;
-    out_dev->V_pad       = host_idx->V_pad;
-    out_dev->K           = host_idx->K;
-    out_dev->n_words     = host_idx->n_words;
-    out_dev->n_waves     = host_idx->n_waves;
-    out_dev->tile_rows   = host_idx->tile_rows;
-    out_dev->weight_bits = host_idx->weight_bits;
-    out_dev->index_bytes = host_idx->index_bytes;
+    out_dev->V                  = host_idx->V;
+    out_dev->V_limit            = host_idx->V_limit;
+    out_dev->V_pad              = host_idx->V_pad;
+    out_dev->K                  = host_idx->K;
+    out_dev->n_words            = host_idx->n_words;
+    out_dev->n_waves            = host_idx->n_waves;
+    out_dev->tile_rows          = host_idx->tile_rows;
+    out_dev->weight_bits        = host_idx->weight_bits;
+    out_dev->index_bytes        = host_idx->index_bytes;
+    out_dev->use_hadamard       = host_idx->use_hadamard;
+    out_dev->hadamard_block     = host_idx->use_hadamard ? host_idx->hadamard_block     : 0;
+    out_dev->hadamard_two_round = host_idx->use_hadamard ? host_idx->hadamard_two_round : 0;
 
     size_t tbl_bytes = (size_t)(host_idx->n_words + 1) * (size_t)host_idx->V_pad * sizeof(uint32_t);
     popsieve_status err = POPSIEVE_ERR_OOM;
@@ -550,6 +631,21 @@ extern "C" popsieve_status popsieve_hip_upload_index(
     if (hipMalloc(&out_dev->d_static_word_order, (size_t)host_idx->n_words * sizeof(int32_t)) != hipSuccess) goto fail;
     if (hipMemcpy(out_dev->d_static_word_order, host_idx->static_word_order, (size_t)host_idx->n_words * sizeof(int32_t), hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
 
+    if (host_idx->use_hadamard) {
+        size_t k_f32 = (size_t)host_idx->K * sizeof(float);
+        if (hipMalloc(&out_dev->d_hadamard_d1, k_f32) != hipSuccess) goto fail;
+        if (hipMemcpy(out_dev->d_hadamard_d1, host_idx->hadamard_d1, k_f32, hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
+        if (hipMalloc(&out_dev->d_x_rot, (size_t)POPSIEVE_HIP_MAX_CHUNK * k_f32) != hipSuccess) goto fail;
+        if (host_idx->hadamard_two_round) {
+            size_t k_i32 = (size_t)host_idx->K * sizeof(int32_t);
+            if (hipMalloc(&out_dev->d_hadamard_perm, k_i32) != hipSuccess) goto fail;
+            if (hipMemcpy(out_dev->d_hadamard_perm, host_idx->hadamard_perm, k_i32, hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
+            if (hipMalloc(&out_dev->d_hadamard_d2, k_f32) != hipSuccess) goto fail;
+            if (hipMemcpy(out_dev->d_hadamard_d2, host_idx->hadamard_d2, k_f32, hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
+            if (hipMalloc(&out_dev->d_x_rot_tmp, (size_t)POPSIEVE_HIP_MAX_CHUNK * k_f32) != hipSuccess) goto fail;
+        }
+    }
+
     if (hipMalloc(&out_dev->d_x_inv, (size_t)POPSIEVE_HIP_MAX_CHUNK * 4 * (size_t)host_idx->n_words * sizeof(uint32_t)) != hipSuccess) goto fail;
     if (hipMalloc(&out_dev->d_deltas, (size_t)POPSIEVE_HIP_MAX_CHUNK * sizeof(float)) != hipSuccess) goto fail;
     if (hipMalloc(&out_dev->d_active_words, (size_t)host_idx->n_words * sizeof(int32_t)) != hipSuccess) goto fail;
@@ -566,6 +662,11 @@ extern "C" void popsieve_hip_free_index(popsieve_hip_index * dev_idx) {
     if (dev_idx->d_mag_table)         (void)hipFree(dev_idx->d_mag_table);
     if (dev_idx->d_word_w_energy)     (void)hipFree(dev_idx->d_word_w_energy);
     if (dev_idx->d_static_word_order) (void)hipFree(dev_idx->d_static_word_order);
+    if (dev_idx->d_hadamard_d1)       (void)hipFree(dev_idx->d_hadamard_d1);
+    if (dev_idx->d_hadamard_perm)     (void)hipFree(dev_idx->d_hadamard_perm);
+    if (dev_idx->d_hadamard_d2)       (void)hipFree(dev_idx->d_hadamard_d2);
+    if (dev_idx->d_x_rot)             (void)hipFree(dev_idx->d_x_rot);
+    if (dev_idx->d_x_rot_tmp)         (void)hipFree(dev_idx->d_x_rot_tmp);
     if (dev_idx->d_x_inv)             (void)hipFree(dev_idx->d_x_inv);
     if (dev_idx->d_deltas)            (void)hipFree(dev_idx->d_deltas);
     if (dev_idx->d_active_words)      (void)hipFree(dev_idx->d_active_words);
@@ -586,8 +687,26 @@ extern "C" popsieve_status popsieve_hip_shortlist(
     if (idx->weight_bits != 1 && idx->weight_bits != 2) return POPSIEVE_ERR_INVALID_ARG;
     if (idx->weight_bits == 2 && !idx->d_mag_table) return POPSIEVE_ERR_INVALID_ARG;
     if (idx->tile_rows != POPSIEVE_HIP_TILE_ROWS) return POPSIEVE_ERR_UNSUPPORTED;
-    if (idx->n_words <= 0 || idx->n_words > POPSIEVE_HIP_MAX_WORDS || idx->n_waves <= 0) {
+    if (idx->K <= 0 || idx->K > INT32_MAX - 31 || idx->n_words <= 0 ||
+        idx->n_words > POPSIEVE_HIP_MAX_WORDS || idx->n_words != (idx->K + 31) / 32 ||
+        idx->n_waves <= 0) {
         return POPSIEVE_ERR_UNSUPPORTED;
+    }
+    if (idx->use_hadamard != 0 && idx->use_hadamard != 1) return POPSIEVE_ERR_INVALID_ARG;
+    if (idx->use_hadamard) {
+        if (!idx->d_hadamard_d1 || !idx->d_x_rot ||
+            idx->hadamard_block < 2 || idx->hadamard_block > 8192 ||
+            (idx->hadamard_block & (idx->hadamard_block - 1)) != 0 ||
+            (idx->K % idx->hadamard_block) != 0) {
+            return POPSIEVE_ERR_INVALID_ARG;
+        }
+        int32_t expected_two = (idx->hadamard_block < idx->K) ? 1 : 0;
+        if (idx->hadamard_two_round != expected_two) {
+            return POPSIEVE_ERR_INVALID_ARG;
+        }
+        if (idx->hadamard_two_round && (!idx->d_hadamard_perm || !idx->d_hadamard_d2 || !idx->d_x_rot_tmp)) {
+            return POPSIEVE_ERR_INVALID_ARG;
+        }
     }
 
     popsieve_shortlist_params p = params_in ? *params_in : popsieve_default_shortlist_params();
@@ -622,10 +741,35 @@ extern "C" popsieve_status popsieve_hip_shortlist(
 
     for (int32_t n0 = 0; n0 < N; n0 += chunk_cap) {
         int32_t n_chunk = (N - n0 < chunk_cap) ? (N - n0) : chunk_cap;
+        const float * x_chunk = d_X + (size_t)n0 * (size_t)idx->K;
+
+        if (idx->use_hadamard) {
+            const int32_t n_blks    = idx->K / idx->hadamard_block;
+            const size_t  fwht_lds  = (size_t)idx->hadamard_block * sizeof(float);
+            if (!idx->hadamard_two_round) {
+                hipLaunchKernelGGL(
+                    k_popsieve_fwht_pass, dim3((uint32_t)n_chunk, (uint32_t)n_blks), dim3(256), fwht_lds, stream,
+                    x_chunk, idx->d_x_rot, idx->d_hadamard_d1, (const int32_t *)nullptr,
+                    idx->K, idx->hadamard_block);
+                if (hipGetLastError() != hipSuccess) return POPSIEVE_ERR_INVALID_ARG;
+            } else {
+                hipLaunchKernelGGL(
+                    k_popsieve_fwht_pass, dim3((uint32_t)n_chunk, (uint32_t)n_blks), dim3(256), fwht_lds, stream,
+                    x_chunk, idx->d_x_rot_tmp, idx->d_hadamard_d1, (const int32_t *)nullptr,
+                    idx->K, idx->hadamard_block);
+                if (hipGetLastError() != hipSuccess) return POPSIEVE_ERR_INVALID_ARG;
+                hipLaunchKernelGGL(
+                    k_popsieve_fwht_pass, dim3((uint32_t)n_chunk, (uint32_t)n_blks), dim3(256), fwht_lds, stream,
+                    idx->d_x_rot_tmp, idx->d_x_rot, idx->d_hadamard_d2, idx->d_hadamard_perm,
+                    idx->K, idx->hadamard_block);
+                if (hipGetLastError() != hipSuccess) return POPSIEVE_ERR_INVALID_ARG;
+            }
+            x_chunk = idx->d_x_rot;
+        }
 
         hipLaunchKernelGGL(
             k_popsieve_prep, dim3(1), dim3(256), 0, stream,
-            d_X + (size_t)n0 * (size_t)idx->K,
+            x_chunk,
             n_chunk, idx->K, idx->n_words, p.act_bits, p.clip_sigma,
             (int32_t)p.energy_mode, n_active,
             idx->d_word_w_energy, idx->d_static_word_order,

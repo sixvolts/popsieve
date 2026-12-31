@@ -195,13 +195,20 @@ PopSieve solves this with **joint bitwise scoring**:
 
 On V620 (Inkling-2-Mini + DSpark, `n_max=7`), this cuts draft latency from **5.40 ms/round to 2.82 ms/round (1.92x)** with identical `85/245` accepted tokens and **+0.8% to +9.0%** end-to-end server throughput across prose, code, and JSON at `np=1` and `np=8`.
 
-### 4.2 Adaptive 2-Bit Weight Sketches (High-Kurtosis LM Heads)
+### 4.2 Adaptive 2-Bit Weight Sketches & Orthogonal Hadamard Rotation
 
-Experiments in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) showed that while 1-bit weights achieve very high Top-1 recall on models like NemoChonk, high-kurtosis / outlier-heavy LM heads (such as Inkling 2) can see 1-bit Top-16 recall dip substantially—and stepping up to a **2-bit weight sketch** recovers recall immediately.
+Experiments in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) showed that while 1-bit weights achieve very high Top-1 recall on models like NemoChonk, high-kurtosis / outlier-heavy LM heads (such as Inkling 2) can see unrotated 1-bit Top-16 recall dip substantially. PopSieve provides **two** complementary solutions:
 
-A 2-bit symmetric odd weight sketch $\{-3, -1, +1, +3\}$ reuses the **exact same** two-plane `XOR + AND + POPCNT` identity from Section 4.1:
-- Memory footprint is ~2x the 1-bit index: still **~2.2x** smaller than `Q4_K`, **~4.2x** smaller than `Q8_0`, and **~7.9x** smaller than `FP16`/`BF16`.
-- **Planned load-time auto-probe:** Run a small set of real calibration activations (preferred over synthetic Gaussian probes, which can miss outlier channels) against a sampled subset of rows at load time to measure 1-bit vs. 2-bit Top-1/Top-16 recall and select precision automatically per model.
+1. **Orthogonal Randomized Walsh-Hadamard Rotation (`use_hadamard = 1`, recommended option for full-`K` 1-bit; defaults to `0` in the C API for backwards compatibility):**
+   Because an orthogonal matrix $Q^\top Q = I$ preserves inner products exactly ($(Q w_v)^\top (Q x) = w_v^\top x$), rotating the weights **once at load time** ($W' = W Q^\top$) and rotating incoming activations on the fly ($x' = Q x$) spreads extreme outlier channels uniformly across all $K$ coordinates without changing a single logit—and **Stage 2 still reads unmodified `W` and `x`**.
+   - **Block-FWHT construction:** For power-of-2 $K \le 8192$ (e.g., `2048`, `4096`), $Q = H_K D_1$ (random $\pm 1$ Rademacher diagonal followed by normalized Fast Walsh-Hadamard Transform). For non-power-of-2 even $K$ (e.g., `2304 = 9 × 256`) or $K > 8192$ (capped to `block <= 8192` so each FWHT block fits in 32 KiB GPU LDS), PopSieve runs a **2-round** transform $Q = H_{\text{blk}} D_2 P H_{\text{blk}} D_1$ with a deterministic permutation $P$ between rounds so energy mixes globally across all blocks.
+   - **Measured impact:** Collapses real hidden-state `max/rms` outlier ratios from `10.72× → 3.62×` (Inkling-2-Mini) and `12.11× → 3.54×` (Qwen4-35B-A3B), lifting 1-bit `R@16` on Inkling-2-Mini from `90.3% → 99.6%` (`R@40`: `85.3% → 98.5%`)—**beating unrotated 2-bit full at half the VRAM and bandwidth**, for only `~7 µs` on V620 and `<15 µs` on CPU.
+   - **Tradeoff with plane skipping:** Because Hadamard rotation flattens channel energy skew, it pairs best with **full-`K` 1-bit**; when aggressively streaming a sub-50% slice of a very wide `K` (`dynamic_x`), unrotated plane skipping preserves natural channel energy concentration.
+
+2. **2-Bit Weight Sketches (`weight_bits = 2`):**
+   A 2-bit symmetric odd weight sketch $\{-3, -1, +1, +3\}$ reuses the **exact same** two-plane `XOR + AND + POPCNT` identity from Section 4.1:
+   - Memory footprint is ~2x the 1-bit index: still **~2.2x** smaller than `Q4_K`, **~4.2x** smaller than `Q8_0`, and **~7.9x** smaller than `FP16`/`BF16`.
+   - Combining `weight_bits = 2` with `use_hadamard = 1` pushes full-`K` recall to **100.0% R@16 / 99.9% R@40** when ultra-strict large-`k` recall is needed.
 
 ---
 
@@ -246,19 +253,26 @@ PopSieve must **never** silently alter semantics when full-vocabulary logits are
 To make PopSieve easy to drop into `llama.cpp`, `gufo`, `vLLM`, `SGLang`, `MLX`, or custom engines, the standalone C99 library (`include/popsieve.h`) exposes a minimal 4-operation interface (`popsieve_index` stores `V`, `V_limit`, `V_pad`, `K`, `weight_bits`, and `tile_rows` metadata):
 
 ```c
-// 1. Load-time index build (1-bit or 2-bit weight sketch from F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q8_K)
+// 1. Load-time index build (1-bit or 2-bit weight sketch, optional orthogonal Hadamard rotation)
 popsieve_status popsieve_build_index(
     const popsieve_tensor * W,          // [V, K] original weights
-    const popsieve_config * cfg,        // weight_bits (1|2), tile_rows (256), v_limit, two_bit_tau_ratio
-    popsieve_index        * out_index); // wave-interleaved [n_words + 1, V_pad] table + row scales
+    const popsieve_config * cfg,        // weight_bits (1|2), tile_rows (256), use_hadamard (0|1), hadamard_seed, ...
+    popsieve_index        * out_index); // wave-interleaved [n_words + 1, V_pad] table + row scales + FWHT params
 
-// 2. Stage 1: Bit-sliced XOR+POPCNT shortlist
+// 2. Stage 1: Bit-sliced XOR+POPCNT shortlist (applies FWHT to X automatically if index->use_hadamard)
 popsieve_status popsieve_shortlist(
     const popsieve_index            * index,
-    const popsieve_tensor           * X,       // [N, K] F32/F16/BF16 activations
-    const popsieve_shortlist_params * params,  // act_bits (3), r_per_wave (2), max_words, energy_mode, ...
+    const popsieve_tensor           * X,       // [N, K] F32/F16/BF16 activations (unmodified)
+    const popsieve_shortlist_params * params,  // act_bits (3|4), clip_sigma, r_per_wave (2), max_words, energy_mode
     popsieve_tensor                 * out_ids, // [N, M] I32 candidate token IDs
     void                          * stream);
+
+// 2b. Helper: Apply the index's deterministic orthogonal FWHT rotation to [n_rows, K] F32 vectors
+popsieve_status popsieve_hadamard_apply(
+    const popsieve_index * index,
+    const float          * in_vec,      // [n_rows, K] F32 (may alias out_vec for in-place)
+    float                * out_vec,     // [n_rows, K] F32 rotated output
+    int32_t                n_rows);
 
 // 3. Stage 2: Exact gather-GEMV rerank + per-row top-k
 popsieve_status popsieve_gather_rerank(

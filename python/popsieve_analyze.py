@@ -149,6 +149,7 @@ def analyze_model(
     k_values: Sequence[int],
     seed: int,
     quick: bool,
+    use_hadamard: bool = False,
 ) -> Dict:
     if not k_values or any(k <= 0 for k in k_values):
         raise ValueError(f"All k values must be >= 1, got {k_values}")
@@ -157,10 +158,10 @@ def analyze_model(
     with load_lm_head(model_path, tensor_name=tensor_name) as head:
         # Build 1-bit and 2-bit indices with deterministic cleanup
         t_b1 = time.perf_counter()
-        with lib.build_index(head, weight_bits=1) as idx_1b:
+        with lib.build_index(head, weight_bits=1, use_hadamard=use_hadamard) as idx_1b:
             dt_1b = time.perf_counter() - t_b1
             t_b2 = time.perf_counter()
-            with lib.build_index(head, weight_bits=2) as idx_2b:
+            with lib.build_index(head, weight_bits=2, use_hadamard=use_hadamard) as idx_2b:
                 dt_2b = time.perf_counter() - t_b2
 
                 # Prepare activations
@@ -186,27 +187,28 @@ def analyze_model(
                 # Configure sweep grid: (weight_bits, act_bits, clip_sigma, energy_mode, max_words, r_per_wave)
                 n_words = idx_1b.n_words
                 w_cap = 80 if n_words > 80 else (n_words // 2 if n_words >= 32 else 0)
+                ab4_sig = 4.0 if use_hadamard else 6.0
 
                 configs = []
                 if quick:
                     configs.append((1, 3, 3.0, "full", 0, 2))
-                    configs.append((1, 4, 6.0, "full", 0, 2))
+                    configs.append((1, 4, ab4_sig, "full", 0, 2))
                     if w_cap > 0:
                         configs.append((1, 3, 3.0, "dynamic_x", w_cap, 2))
                         configs.append((1, 3, 3.0, "static_w", w_cap, 2))
                     configs.append((2, 3, 3.0, "full", 0, 2))
-                    configs.append((2, 4, 6.0, "full", 0, 2))
+                    configs.append((2, 4, ab4_sig, "full", 0, 2))
                     if w_cap > 0:
                         configs.append((2, 3, 3.0, "dynamic_x", w_cap, 2))
                 else:
                     for wb in (1, 2):
                         configs.append((wb, 2, 3.0, "full", 0, 2))
                         configs.append((wb, 3, 3.0, "full", 0, 2))
-                        configs.append((wb, 4, 6.0, "full", 0, 2))
+                        configs.append((wb, 4, ab4_sig, "full", 0, 2))
                         configs.append((wb, 3, 3.0, "full", 0, 1))
                         if w_cap > 0:
                             configs.append((wb, 3, 3.0, "dynamic_x", w_cap, 2))
-                            configs.append((wb, 4, 6.0, "dynamic_x", w_cap, 2))
+                            configs.append((wb, 4, ab4_sig, "dynamic_x", w_cap, 2))
                             configs.append((wb, 3, 3.0, "static_w", w_cap, 2))
                             configs.append((wb, 3, 3.0, "hybrid", w_cap, 2))
 
@@ -276,6 +278,7 @@ def analyze_model(
                     "index_2b_mib": round(idx_2b.index_bytes / mib, 2),
                     "row_norm_cv": round(idx_1b.row_norm_cv, 4),
                     "weight_kurtosis": round(idx_1b.weight_kurtosis, 2),
+                    "use_hadamard": use_hadamard,
                     "activation_source": act_source,
                     "timing_sec": {
                         "build_1b": round(dt_1b, 2),
@@ -309,9 +312,10 @@ def _print_report(res: Dict, k_values: Sequence[int]) -> None:
         f"PopSieve Index: 1-bit = {res['index_1b_mib']:.1f} MiB ({res['head_mib']/max(res['index_1b_mib'],0.01):.1f}x smaller) | "
         f"2-bit = {res['index_2b_mib']:.1f} MiB ({res['head_mib']/max(res['index_2b_mib'],0.01):.1f}x smaller)"
     )
+    had_str = " | Hadamard: on" if res.get("use_hadamard") else ""
     print(
         f"Weight Stats: row-norm CV = {res['row_norm_cv']:.3f} | "
-        f"excess kurtosis = {res['weight_kurtosis']:.2f} | Probes: {res['activation_source']}"
+        f"excess kurtosis = {res['weight_kurtosis']:.2f} | Probes: {res['activation_source']}{had_str}"
     )
     print(
         f"Recommendation: {res['recommendation']['weight_sketch']} | {res['recommendation']['best_target']}"
@@ -374,6 +378,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Number of queries (default: 24 for synthetic probes, all rows for --activations)")
     ap.add_argument("--k", type=int, nargs="+", default=[1, 10, 16, 40], help="Top-k values for recall@k")
     ap.add_argument("--seed", type=int, default=42, help="PRNG seed for synthetic probes")
+    ap.add_argument("--hadamard", action="store_true",
+                    help="Enable orthogonal Walsh-Hadamard rotation on W and X before bitpacking")
     ap.add_argument("--quick", action="store_true", help="Run compact sweep (5-6 key configs per model)")
     ap.add_argument("--json", type=Path, default=None, help="Write full structured JSON report to path")
     ap.add_argument("--lib", type=Path, default=None, help="Path to libpopsieve shared library")
@@ -398,6 +404,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 k_values=args.k,
                 seed=args.seed,
                 quick=args.quick,
+                use_hadamard=args.hadamard,
             )
             results.append(res)
             _print_report(res, args.k)
