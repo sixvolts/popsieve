@@ -1,2 +1,74 @@
-# vspark
-speculative execution acceleration technique
+# VSpark
+
+**Training-free, hardware-portable vocabulary shortlisting via bit-sliced `XOR + POPCNT` and exact Stage-2 reranking.**
+
+VSpark accelerates large-vocabulary language model output projections (`LM heads`) without retraining, fine-tuning, or pruning the vocabulary. At load time, it packs any existing FP16, BF16, FP8, or quantized LM head into a compact 1-bit (or 2-bit) sign index. At runtime, a pure bitwise pre-filter eliminates >99% of vocabulary rows in sub-millisecond time, and an exact second stage computes true logits over only the surviving shortlist.
+
+Originally prototyped for speculative decoding draft heads (**MTP**, **DFlash1**, **DFlash2**, **DSpark**) in `llama.cpp` on AMD GPUs, VSpark is designed as a standalone, engine-agnostic and processor-agnostic technique—along with a portable PoC and cross-model study to find where it helps most.
+
+![VSpark Two-Stage Architecture](docs/assets/vspark-architecture.png)
+
+---
+
+## The Problem
+
+Modern LLMs ship with 128k–262k token vocabularies and wide hidden states (`K = 2,048–8,192`), making a single LM-head projection **0.3–3+ GiB** of memory reads per step just to keep the top 1–64 tokens and discard the other 99.97%.
+
+- **Speculative drafters** (MTP, DFlash1/2, DSpark, Eagle3) spend **50–80% of draft latency** in the LM head.
+- **Sparse MoEs and small dense models** can spend **15–40% of total decode bandwidth** in the LM head.
+- **Static vocab pruning (`d2t`)** permanently drops tail tokens, while **heavier head quantization** degrades logit calibration across the board.
+
+## The Core Idea
+
+1. **Load-time index (zero training):** Pack the signs of the LM-head weights `W [V, K]` into wave-interleaved 1-bit planes plus one mean-magnitude scale per row (~4.4x smaller vs. `Q4_K`, ~8.4x vs. `Q8_0`, ~15.9x vs. `FP16/BF16`). Optionally pack 2-bit tables for outlier-heavy heads or additive residual heads (such as DSpark's Markov head).
+2. **Stage 1 — Bit-sliced shortlist:** Quantize activation `x` into symmetric odd 3-bit integers (`{-7, -5, -3, -1, +1, +3, +5, +7}`), optionally filter to the highest-energy activation channels, score every vocab row with pure integer `XOR + POPCNT`, and select the top `r` rows per 256-row wave (`M ~ 1,000–2,000` candidates at `r = 2` for `V = 128k–256k`, <0.8% of `V`).
+3. **Stage 2 — Exact rerank:** Run exact dot products over **only** the `M` shortlisted rows using the unmodified original LM-head weights (`Q4_K`, `Q6_K`, `Q8_0`, `BF16`, `FP16`, etc.) to emit exact top-`k` logits and token IDs.
+4. **Exactness & clean fallback:**
+   - **Speculative decoding** is mathematically lossless—the target model still verifies every drafted token against its full distribution.
+   - **Direct target decoding** produces exact logits for all shortlisted tokens under greedy (`k = 1`) and pure top-`k` sampling (subject to Stage-1 recall), and automatically falls back to the full LM head whenever full-vocabulary normalization or penalties are required (`top_p`, `min_p`, `n_probs`, full-vocab grammars/penalties, or large `k`).
+
+See **[docs/deepdive.md](docs/deepdive.md)** for the full mathematical formulation, memory layout, joint additive heads, 1-bit vs. 2-bit weight sketches, hardware mappings, and engine contract.
+
+---
+
+## Portability
+
+Stage 1 needs no vendor matrix cores—only integer `XOR`, `POPCNT`, and local reductions—making it portable across:
+
+- **GPUs:** AMD ROCm/HIP (`v_bcnt_u32_b32`), NVIDIA CUDA (`__popc`), Apple Metal (`popcount`), Vulkan (`bitCount`)
+- **CPUs:** x86-64 (AVX-512 `VPOPCNTDQ` / AVX2), ARM64 (NEON `cnt` / SVE)
+- **Engines:** `llama.cpp`, `gufo`, `vLLM`, `SGLang`, `MLX`, or custom runtimes via a minimal 3-op (+ optional joint op) interface.
+
+---
+
+## Early Prototype Highlights
+
+Measured in our initial `llama.cpp` AMD HIP prototype on Radeon Pro V620 (`gfx1030`, 512 GB/s GDDR6) with lossless target verification:
+
+| Workload | Metric | Baseline | With VSpark | Gain |
+| --- | --- | ---: | ---: | ---: |
+| **Inkling-2-Mini + DSpark** (`n_max=7`, joint 1b+2b) | Draft step latency | 5.40 ms/rnd *(Full head)* | **2.82 ms/rnd** | **1.92x** |
+| **Inkling-2-Mini + DSpark** (`llama-server`, `np=1`) | End-to-end (prose / code / JSON) | 66.0 / 75.8 / 73.4 t/s *(Full head)* | **70.2 / 80.2 / 74.2 t/s** | **+1.1% to +6.4%** |
+| **Inkling-2-Mini + DSpark** (`llama-server`, `np=8`) | End-to-end (prose / code / JSON) | 141.6 / 142.6 / 150.0 t/s *(Full head)* | **148.7 / 143.7 / 163.5 t/s** | **+0.8% to +9.0%** |
+| **Qwen4-35B-A3B + MTP** (`V=248k`) | Draft step (`N=1` / `N=8`) | 1.72 / 2.83 ms *(Full head)*¹ | **0.69 / 1.27 ms** | **~2.5x / ~2.2x** |
+| **Qwen3.8-27B + MTP** (`V=248k`) | Draft step (`N=1` / `N=8`) | 3.11 / 4.10 ms *(Full head)*¹ | **1.16 / 1.54 ms** | **~2.7x / ~2.7x** |
+| **Muse-Glimmer-1.5-30B + DFlash2** (`Q4_K`, `K=6656`, `n_max=5`) | End-to-end (`np=1` / `np=8`) | Full head | **up to 184.6 t/s** *(JSON `np=8`)* | **+1.5% to +4.8%** |
+
+*¹ Full LM-head MTP baselines were measured in the initial 1-bit FP16-LUT prototype commit; the 3-bit bit-sliced VSpark kernel adds a further 1.16x–1.59x speedup over that v1 LUT shortlist (see [docs/deepdive.md](docs/deepdive.md#7-detailed-prototype-measurements) for the full breakdown).*
+
+---
+
+## Roadmap
+
+- [x] High-level overview (`README.md`) & technical deep dive ([`docs/deepdive.md`](docs/deepdive.md))
+- [ ] **Portable Reference & Simulator (`reference/`, `python/`):** C99/C++ reference + offline GGUF/Safetensors recall@k and bandwidth analyzer across 1b/2b weights and 1b–4b activations
+- [ ] **Multi-Backend PoCs (`backends/`):** Standalone CPU SIMD + HIP / CUDA / Metal / Vulkan microbenchmarks and parity tests
+- [ ] **Cross-Model Study (`benchmarks/`):** Systematic evaluation across speculative drafters, ultra-sparse MoEs, and compact large-vocab dense models
+
+---
+
+## Acknowledgments & License
+
+VSpark builds on the 1-bit sign-shortlist + exact Stage-2 rerank concept pioneered in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) (including energy-selected sign dimensions and 2-bit sketch insights on Inkling 2), generalizing it with symmetric odd bit-sliced activations, dynamic activation-energy plane skipping, joint additive head scoring, and engine/processor portability.
+
+Licensed under the MIT License — see [LICENSE](LICENSE).

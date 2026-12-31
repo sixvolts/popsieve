@@ -1,0 +1,323 @@
+# VSpark Technical Deep Dive
+
+This document details the mathematical formulation, memory layout, algorithmic extensions, hardware mappings, exact-fallback invariants, and planned experiment matrix behind **VSpark**.
+
+![VSpark Two-Stage Architecture](assets/vspark-architecture.png)
+
+> **Prototype vs. Generalized Design:** Sections 2–6 describe the generalized VSpark architecture alongside exact details from our initial `llama.cpp` AMD HIP prototype. Currently, the prototype implements `Q4_K`/`Q6_K`/`Q8_0` base heads (`K <= 8192`, `V >= 32768`), `BF16`/`F16`/`Q8_0` DSpark Markov heads (`R <= 1024`), `F32` activations, fused Stage-2 `F32` bias, and post-gather `logit_scale`/`softcap`. The standalone VSpark specification generalizes this to `FP16`/`BF16`/`FP8` base heads, `F16` activations, fused epilogues, and automatic 1-bit vs. 2-bit weight sketch selection.
+
+---
+
+## 1. Bandwidth Motivation
+
+For an output projection $z = W x$ with vocabulary size $V$ and hidden dimension $K$, a decode step with small batch size $N \in [1, 16]$ is almost purely memory-bandwidth bound. Every step reads the full $V \times K$ weight matrix. Using consistent binary units (`GiB` / `MiB`) and including the `+1` `float32` per-row scale plane in the 1-bit index:
+
+| Model Family | Vocab ($V$) | Hidden ($K$) | Full Head (`Q4_K` / `Q8_0` / `BF16`) | 1-bit Index Size | Stage-1 Compression |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5 / Qwen3.8 / Qwen4 | 248,320 | 2,048–5,120 | 0.27–0.67 / 0.50–1.26 / 0.95–2.37 GiB | 62–153 MiB | ~4.4x–15.9x |
+| Gemma 4 | 262,144 | 2,560–5,376 | 0.35–0.74 / 0.66–1.40 / 1.25–2.62 GiB | 81–169 MiB | ~4.4x–15.9x |
+| Muse-Glimmer 1.5 | 152k–256k | 6,656 | 0.53–0.89 / 1.00–1.69 / 1.88–3.17 GiB | 121–204 MiB | ~4.5x–15.9x |
+| Inkling 2 / DeepSeek / Llama 3 | 128k–200k | 2,048–7,168 | 0.14–0.75 / 0.26–1.42 / 0.49–2.67 GiB | 32–172 MiB | ~4.4x–15.9x |
+
+*Byte-for-byte 1-bit compression ratios (including the `float32` row scale plane, 1.004–1.016 bits/weight): **~4.43x–4.48x** vs. `Q4_K` (4.5 bpw), **~8.37x–8.46x** vs. `Q8_0` (8.5 bpw), and **~15.75x–15.93x** vs. `FP16`/`BF16` (16 bpw).*
+
+When dynamic activation-energy plane skipping streams $K_{\text{eff}} = 2560$ dims (for $k \le 10$) or $K_{\text{eff}} = 4096$ dims (for $k > 10$, e.g. DFlash2) out of $K = 5120\text{--}6656$, Stage-1 memory traffic drops an additional **1.6x–2.6x** (to **~77–126 MiB** total). Stage 2 then reads only $M \approx 1{,}000\text{--}2{,}000$ rows (<0.8% of $V$): **~2.7–10.1 MiB** for `Q4_K`/`Q8_0` (`K = 2560–5120`) or **~19–25 MiB** for `BF16` (`K = 5120–6656`).
+
+---
+
+## 2. Mathematical Formulation
+
+### 2.1 Load-Time 1-Bit Weight Index
+
+Given an unmodified LM head $W \in \mathbb{R}^{V \times K}$ (stored in any floating-point or block-quantized format), VSpark constructs two load-time arrays with zero training:
+
+1. **Binary sign matrix** $S \in \{-1, +1\}^{V \times K}$, packed 32 dims per `uint32_t` word:
+
+   ```math
+   S_{v, j} = \begin{cases} +1 & \text{if } W_{v,j} \ge 0 \quad (\text{bit } = 1) \\ -1 & \text{if } W_{v,j} < 0 \quad (\text{bit } = 0) \end{cases}
+   ```
+
+2. **Per-row mean-magnitude scale** $\alpha_v \in \mathbb{R}_{\ge 0}$:
+
+   ```math
+   \alpha_v = \frac{1}{K} \sum_{j=0}^{K-1} |W_{v, j}|
+   ```
+
+Under the standard XNOR-Net / binary-sketch approximation $\hat{W}_{v,j} = \alpha_v S_{v,j}$, the approximate logit for row $v$ and query $x \in \mathbb{R}^K$ is:
+
+```math
+\hat{z}_v = \alpha_v \sum_{j=0}^{K-1} S_{v,j} x_j
+```
+
+> **Why keep $\alpha_v$?** LM-head rows have widely varying norms (frequent tokens, punctuation, and rare/unused tokens differ in $\|W_v\|_1$ by 2–5x). Dropping $\alpha_v$ collapses Top-1 recall on many checkpoints; multiplying by a single `float32` $\alpha_v$ per row costs only **0.5%–1.6%** extra memory (1.56% at $K = 2048$, 1.25% at $K = 2560$, <1% for $K > 3200$) and restores calibrated ranking.
+
+### 2.2 Symmetric Odd $b$-Bit Bit-Sliced Activations
+
+Earlier 1-bit shortlist prototypes used small lookup tables (e.g., 4-bit nibble FP16 LUTs in shared memory) to accumulate $\sum_j S_{v,j} x_j$. On modern GPUs, LUT gathers suffer from shared-memory bank conflicts, register pressure, and non-trivial setup overhead per row.
+
+VSpark replaces LUTs with **symmetric odd $b$-bit bit-sliced quantization** of $x$ (default $b = 3$, configurable $b \in \{1, 2, 3, 4\}$):
+
+1. Compute the activation RMS and clip threshold:
+
+   ```math
+   \text{rms}(x) = \sqrt{\frac{1}{K} \sum_{j=0}^{K-1} x_j^2}, \qquad c = 3 \cdot \text{rms}(x)
+   ```
+
+2. Map each $x_j \in [-c, +c]$ uniformly to the $2^b$ symmetric odd integers $\mathcal{Q}_b = \{-(2^b - 1), \dots, -3, -1, +1, +3, \dots, +(2^b - 1)\}$ (for $b = 3$: $\{-7, -5, -3, -1, +1, +3, +5, +7\}$). Let:
+
+   ```math
+   u_j = \text{clamp}\!\left(\left\lfloor \frac{\text{clamp}(x_j, -c, c) + c}{2c} \cdot 2^b \right\rfloor,\; 0,\; 2^b - 1\right) \in \{0, \dots, 2^b - 1\}
+   ```
+
+   Then the quantized odd value decomposes cleanly into $b$ binary bitplanes with **zero zero-point offset**:
+
+   ```math
+   q_j = 2 u_j - (2^b - 1) = \sum_{p=0}^{b-1} 2^p \, (2 u_{j,p} - 1)
+   ```
+
+   where $u_{j,p} \in \{0, 1\}$ is bit $p$ of $u_j$, so $b_{j,p} = (2 u_{j,p} - 1) \in \{-1, +1\}$.
+
+3. **Pure `XOR + POPCNT` inner product:**
+   For any binary bitplane $p \in \{0, \dots, b-1\}$ and 32-element word $w$, let $W_{v,w}$ be the 32-bit sign word of row $v$ and store the **pre-inverted** activation bitplane $\tilde{X}_{p,w} = \neg X_{p,w}$ in shared/LDS/L1 cache once per query. The number of matching signs (`+1 * +1` or `-1 * -1`) in word $w$ is:
+
+   ```math
+   m_{v,p,w} = \text{popcnt}\!\left(W_{v,w} \oplus \tilde{X}_{p,w}\right)
+   ```
+
+   Summing over all $n_w$ active words ($K_{\text{eff}} = 32 n_w$ dimensions):
+
+   ```math
+   \text{acc}_v = \sum_{j \in \text{active}} S_{v,j} q_j = 2 \sum_{p=0}^{b-1} 2^p \sum_{w \in \text{active}} \text{popcnt}\!\left(W_{v,w} \oplus \tilde{X}_{p,w}\right) - (2^b - 1) K_{\text{eff}}
+   ```
+
+   Notice that the centering constant $-(2^b - 1) K_{\text{eff}}$ **must be subtracted before multiplying by $\alpha_v$** because $\alpha_v$ varies per row; keeping the exact centered integer accumulator $\text{acc}_v$ preserves unbiased score calibration across rows of different norms.
+
+4. **Calibrated approximate logit (for joint additive scoring):**
+   When calibrated approximate logits are required (e.g., to combine with an additive head in Section 4.1), VSpark evaluates all planes ($K_{\text{eff}} = K$, no plane skipping so logit magnitude stays unbiased) and multiplies by the activation bin half-width $\Delta_x = c / 2^b$:
+
+   ```math
+   \Delta_x = \frac{c}{2^b}, \qquad \hat{z}_v = \alpha_v \cdot \Delta_x \cdot \text{acc}_v
+   ```
+
+   *(For pure Stage-1 ranking on a single head, $\Delta_x > 0$ is a query constant and can be factored out.)*
+
+> **Why $b = 3$ is the sweet spot:** Going from $b = 1$ (2 levels) to $b = 3$ (8 odd levels) eliminates nearly all activation quantization noise while adding only 2 extra ALU `XOR + POPCNT` instructions per 32-bit weight word—**zero extra HBM/GDDR6 weight reads**, since $W_{v,w}$ is loaded once into a register and tested against $\tilde{X}_{0,w}, \tilde{X}_{1,w}, \tilde{X}_{2,w}$ from LDS/L1.
+
+---
+
+## 3. Memory Layout & Dynamic Activation-Energy Plane Skipping
+
+### 3.1 Wave-Interleaved, Word-Major Index Layout
+
+Let $R_w = 256$ rows per tile/wave group (matching 4x Wave64 or 8x Wave32 on GPU, or a cache-friendly SIMD block on CPU), $n_{\text{waves}} = \lceil V / R_w \rceil$, $V_{\text{pad}} = n_{\text{waves}} \cdot R_w$, and $n_{\text{words}} = K / 32$.
+
+Vocabulary rows are permuted into interleaved slots:
+
+```math
+\text{slot } s = \text{wave} \cdot R_w + \text{local} \quad \Longleftrightarrow \quad \text{orig\_row} = \text{local} \cdot n_{\text{waves}} + \text{wave}
+```
+
+And stored **word-major** in a single contiguous `int32` array of row-major shape **`[n_words + 1, V_pad]`** *(ggml column-major `ne = [V_pad, n_words + 1]`)*.
+- Words `0 .. n_words - 1`: `table[w * V_pad + s]` holds the 32 weight sign bits for slot $s$, word $w$.
+- Word `n_words`: `table[n_words * V_pad + s]` holds `bitcast<int32>(alpha[orig_row])`.
+- Padding slots (`orig_row >= V`) are zeroed at index build time; at runtime, any slot with `orig_row >= V_limit` is masked to $-\infty$ during top-$r$ selection.
+
+**Why this layout matters:**
+1. **Coalesced vectorized reads:** Adjacent lanes read contiguous `uint4` / `uint32` vectors within `table[w * V_pad + wave * R_w + ...]`, achieving 100% cache-line utilization.
+2. **Stratified global diversity without global sort:** Striding `orig_row` across `n_waves` spreads clustered BPE token IDs (ASCII, CJK, code, special tokens) evenly across waves, so taking the top $r \in \{1, 2\}$ candidates per 256-row wave produces a shortlist of $M = r \cdot n_{\text{waves}}$ candidates (~1,000–2,000 at $r = 2$ for $V = 128\text{k}\text{--}256\text{k}$) with zero inter-block synchronization.
+3. **O(1) plane skipping:** Because words are the outer dimension, skipping a low-energy 32-dim word $w$ skips the entire contiguous plane `table[w * V_pad + ...]` with zero wasted DRAM traffic.
+
+### 3.2 Dynamic Per-Batch Activation-Energy Plane Skipping
+
+Earlier 1-bit shortlist designs ranked columns statically at load time by weight energy ($\sum_v W_{v,j}^2$) and permanently dropped half the columns. Because transformer hidden states are non-stationary across tokens and domains, a channel with modest average weight variance can carry a large activation spike on a given token.
+
+VSpark instead ranks **32-dim activation words dynamically per micro-batch** (chunked up to $N_{\text{chunk}} = 8$ queries so active words remain tailored to each micro-batch):
+
+1. Compute **per-row normalized** word energy so no single high-norm query dominates selection:
+
+   ```math
+   E_w = \sum_{n=0}^{N_{\text{chunk}}-1} \frac{\sum_{j=32w}^{32w+31} x_{n,j}^2}{\sum_{j=0}^{K-1} x_{n,j}^2}
+   ```
+
+2. If $n_{\text{words}} > w_{\max}$, select the top $w_{\max}$ words by $E_w$ into a small shared-memory index table `active_words[w_max]`.
+3. Stream **only** those $w_{\max}$ planes from the sign index.
+
+In our `llama.cpp` prototype:
+- Default cap $w_{\max} = 80$ words ($K_{\text{eff}} = 2560$ dims) for MTP / DFlash1 ($k \le 10$).
+- Default cap $w_{\max} = 128$ words ($K_{\text{eff}} = 4096$ dims) for DFlash2 selector lattices ($k > 10$, e.g. top-16 candidate lattices).
+- For models with $K \le 2560$ (or calibrated DSpark base scores), all words are active (100% of dims read).
+
+---
+
+## 4. Extensions: Joint Additive Heads & 2-Bit Weight Sketches
+
+### 4.1 Joint Additive Head Scoring (DSpark Markov Heads)
+
+Some speculative architectures do not compute logits from a single matrix multiply. In **DSpark** (e.g., Inkling-2-Mini), each block position $t$ computes:
+
+```math
+z^{(t)} = \underbrace{W_{\text{out}} x^{(t)}}_{\text{base logits (once per block)}} + \underbrace{M_2 h^{(t)} + b}_{\text{Markov step correction}}
+```
+
+Because $M_2 h^{(t)}$ shifts token rankings substantially between Markov steps, shortlisting on $W_{\text{out}} x^{(t)}$ alone yields poor recall.
+
+VSpark solves this with **joint bitwise scoring**:
+1. **Base pass (once per block):** Run calibrated Stage 1 on `W_out` (all words active, $K_{\text{eff}} = K$) to emit calibrated `FP16` approximate base logits $\hat{z}_{\text{base}}^{(t)}[s]$ in wave-interleaved slot order.
+2. **Load-time 2-bit Markov table:** Pack `M_2` (rank $R \ll K$, e.g. $R = 256\text{--}512$, prototype up to $R = 1024$) into a **2-bit symmetric odd** $\{-3, -1, +1, +3\}$ sign ($S$) + high-magnitude ($H$) table aligned to the **exact same** `V_pad` interleaved slot order. With threshold $\tau_v = 1.23 \cdot \frac{1}{R}\sum_{j=0}^{R-1} |M_2[v,j]|$ (the Gaussian Lloyd-Max ratio $0.9816 / \sqrt{2/\pi} \approx 1.2302$), let $\text{hi\_cnt}_v = |\{j : |M_2[v,j]| > \tau_v\}|$ and use the **L1-norm-preserving** per-row scale:
+
+   ```math
+   \beta_v = \frac{\sum_{j=0}^{R-1} |M_{2}[v, j]|}{R + 2 \cdot \text{hi\_cnt}_v}
+   ```
+
+   Store $\beta_v$, $\text{hi\_cnt}_v$, and the pre-permuted `F32` bias $b[s]$ aligned to `V_pad`.
+3. **2-bit `XOR + AND + POPCNT` scoring:** For each activation bitplane $p$ with pre-inverted word $\tilde{h}_{p,w}$, let $a = S_{v,w} \oplus \tilde{h}_{p,w}$. Since a high-magnitude weight contributes $3 = 1 + 2$, the exact centered 2-bit accumulator is:
+
+   ```math
+   \text{acc}_v^{(2\text{b})} = 2 \sum_{p=0}^{b-1} 2^p \sum_{w} \Big(\text{popcnt}(a) + 2 \cdot \text{popcnt}(a \land H_{v,w})\Big) - (2^b - 1)\big(R + 2 \cdot \text{hi\_cnt}_v\big)
+   ```
+
+   This costs $b$ XORs, $b$ ANDs, and $2b$ POPCNTs per 32-dim word.
+4. **Per-step joint shortlist & Stage-2 exact gather:** Score $\hat{z}_{\text{base}}^{(t)}[s] + \beta_v \Delta_h \text{acc}_v^{(2\text{b})} + b[s]$ in registers, select top-$r$ per wave, and evaluate exact $W_{\text{out}}[\text{id}] \cdot x^{(t)} + M_2[\text{id}] \cdot h^{(t)} + b[\text{id}]$ over only the $M$ shortlisted IDs.
+
+On V620 (Inkling-2-Mini + DSpark, `n_max=7`), this cuts draft latency from **5.40 ms/round to 2.82 ms/round (1.92x)** with identical `85/245` accepted tokens and **+0.8% to +9.0%** end-to-end server throughput across prose, code, and JSON at `np=1` and `np=8`.
+
+### 4.2 Adaptive 2-Bit Weight Sketches (High-Kurtosis LM Heads)
+
+Experiments in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) showed that while 1-bit weights achieve very high Top-1 recall on models like NemoChonk, high-kurtosis / outlier-heavy LM heads (such as Inkling 2) can see 1-bit Top-16 recall dip substantially—and stepping up to a **2-bit weight sketch** recovers recall immediately.
+
+A 2-bit symmetric odd weight sketch $\{-3, -1, +1, +3\}$ reuses the **exact same** two-plane `XOR + AND + POPCNT` identity from Section 4.1:
+- Memory footprint is ~2x the 1-bit index: still **~2.2x** smaller than `Q4_K`, **~4.2x** smaller than `Q8_0`, and **~7.9x** smaller than `FP16`/`BF16`.
+- **Planned load-time auto-probe:** Run a small set of real calibration activations (preferred over synthetic Gaussian probes, which can miss outlier channels) against a sampled subset of rows at load time to measure 1-bit vs. 2-bit Top-1/Top-16 recall and select precision automatically per model.
+
+---
+
+## 5. Stage 2: Exact Gather-GEMV & Fallback Invariants
+
+### 5.1 Stage-2 Gather-GEMV
+
+Stage 2 takes `CandidateIDs[N, M]` (`M ~ 1,000–2,000`) and evaluates exact inner products against the **unmodified original weights** `W` (`Q4_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `FP8`, etc.):
+- Multiple candidates per block (4–8 warps/wavefronts per block, one candidate per warp) cooperatively compute `W[id, :] · x[n, :]` for each query `n = blockIdx.y`.
+- Optional bias, logit scale, and softcapping (`tanh`) are applied before the final top-$k$ reduction.
+- **Per-row mixed $k$:** In batched serving (`N > 1`), different active slots often request different `top_k` (e.g., slot 0 greedy `k=1`, slot 1 `k=10`, slot 2 `k=40`). Stage 2 runs a single Stage-2 top-$k$ reduction with $k_{\max} = \max_{n} k_n$ and slices each output row cleanly to its exact $k_n$.
+
+### 5.2 Exactness & Automatic Fallback Rules
+
+VSpark must **never** silently alter semantics when full-vocabulary logits are required. An engine integration should gate VSpark on all of the following:
+
+1. **Sampler eligibility (active rows only):** Every *active* output row in the batch must be either greedy (`k = 1`) or pure `top_k` with $1 \le k \le k_{\text{cap}}$ (e.g., $k_{\text{cap}} = 64$). Idle slots must **not** disable VSpark for active slots.
+2. **No full-vocabulary post-processors:** Automatically fall back to the full LM head if any active row requests:
+   - Probability-truncating samplers requiring full-vocab softmax (`top_p`, `min_p`, `typical_p`, `xtc`, `mirostat`, `top_n_sigma`),
+   - Token-level logprobs (`n_probs > 0`) or raw full-vocab logits (`want_raw_logits`),
+   - Full-vocab logit biases, repeat/DRY penalties, or constrained grammars applied before top-$k$.
+3. **No unindexed dynamic weight adapters:** Automatically fall back if dynamic LoRA adapters, Hadamard transforms, or unabsorbed external weight scales apply to `W` (unless folded into the index).
+4. **Zero-output catch-up batches:** When a speculative draft catch-up batch requests `0` output logits, skip **both** the full LM head and VSpark entirely.
+
+---
+
+## 6. Hardware Portability & Minimal Engine Contract
+
+### 6.1 Portable Hardware Primitives
+
+| Processor / API | Stage-1 Bitwise Primitive | Shared / Fast Memory | Wave / Tile Reduction |
+| --- | --- | --- | --- |
+| **AMD ROCm / HIP** (GCN, RDNA, CDNA) | `v_xor_b32` + `v_bcnt_u32_b32` (`__popc`) | 64 KiB LDS (pre-inverted $\tilde{X}$) | `__shfl_xor` (Wave32 / Wave64) |
+| **NVIDIA CUDA** | `^` + `__popc` (or `LOP3` + `POPC`) | Shared memory / L1 | `__shfl_xor_sync` (Warp32) |
+| **Apple Metal** | `^` + `popcount()` | Threadgroup memory | `simd_shuffle_xor` (SIMD32) |
+| **Vulkan Compute** | `^` + `bitCount()` | `shared` workgroup memory | `subgroupShuffleXor` |
+| **x86-64 CPU** | AVX-512 `VPOPCNTDQ` / AVX2 `VPSHUFB` | L1d cache (32–48 KiB) | Register/tile top-$r$ |
+| **ARM64 CPU** | NEON `veorq_u8` + `vcntq_u8` / SVE | L1d cache | Register/tile top-$r$ |
+
+### 6.2 Minimal Engine Integration Contract
+
+To make VSpark easy to drop into `llama.cpp`, `gufo`, `vLLM`, `SGLang`, `MLX`, or custom engines, the standalone library will expose a minimal 4-operation interface (`vspark_index` stores `V`, `V_limit`, `V_pad`, `K`, `weight_bits`, and `tile_rows` metadata):
+
+```c
+// 1. Load-time index build (1-bit or 2-bit weight sketch from any weight format)
+vspark_status vspark_build_index(
+    const vspark_tensor * W,          // [V, K] original weights (F16/BF16/FP8/Q8_0/Q6_K/Q4_K/...)
+    const vspark_config * cfg,        // weight_bits (1|2|auto), tile_rows (256), V_limit, ...
+    vspark_index        * out_index); // wave-interleaved [n_words + 1, V_pad] table + row scales
+
+// 2. Stage 1: Bit-sliced XOR+POPCNT shortlist
+vspark_status vspark_shortlist(
+    const vspark_index  * index,
+    const vspark_tensor * X,          // [N, K] F32/F16 activations
+    int32_t               act_bits,   // default 3 (symmetric odd)
+    int32_t               r_per_wave, // 1 or 2 candidates per wave
+    int32_t               max_words,  // dynamic X-energy plane cap (0 = all words)
+    vspark_tensor       * out_ids,    // [N, M] I32 candidate token IDs
+    void                * stream);
+
+// 3. Stage 2: Exact gather-GEMV rerank + per-row top-k
+vspark_status vspark_gather_rerank(
+    const vspark_tensor * W,          // unmodified original weights
+    const vspark_tensor * X,          // [N, K] activations
+    const vspark_tensor * cand_ids,   // [N, M] I32 candidates from Stage 1
+    const int32_t       * row_k,      // [N] per-row requested k_n (1 <= k_n <= k_max)
+    int32_t               k_max,      // output column width (= max_n row_k[n])
+    const vspark_epilog * epilog,     // optional logit_scale, softcap, bias
+    vspark_tensor       * out_logits, // [N, k_max] F32 exact sorted logits
+    vspark_tensor       * out_ids,    // [N, k_max] I32 exact sorted token IDs
+    void                * stream);
+
+// 4. Optional: Joint additive head shortlist (DSpark / residual Markov heads)
+vspark_status vspark_joint_shortlist(
+    const vspark_tensor * approx_base, // [N, V_pad] F16 calibrated base scores (K_eff == K)
+    const vspark_index  * delta_index, // 2-bit sign+mag table + hi_cnt + scales (aligned to V_pad)
+    const vspark_tensor * H,           // [N, R] residual head input
+    const vspark_tensor * bias_perm,   // [V_pad] optional pre-permuted F32 bias
+    int32_t               act_bits,    // default 3 (symmetric odd)
+    int32_t               r_per_wave,
+    vspark_tensor       * out_ids,     // [N, M] I32 candidate token IDs
+    void                * stream);
+```
+
+---
+
+## 7. Detailed Prototype Measurements
+
+Measured on AMD Radeon Pro V620 (`gfx1030`, 32 GB GDDR6, 512 GB/s) and verified for parity on AMD Instinct MI50 (`gfx906`, 32 GB HBM2, 1024 GB/s) in `llama.cpp`:
+
+### Full LM Head vs. VSpark (Direct Head-to-Head)
+
+| Model & Head | Quant / Dims | Mode | Full LM Head | VSpark | Gain / Notes |
+| --- | --- | --- | ---: | ---: | --- |
+| Inkling-2-Mini + DSpark | `Q8_0` head + `BF16` Markov | Draft round (`n_max=7`) | 5.40 ms | **2.82 ms** | **1.92x**, identical 85/245 accepted |
+| Inkling-2-Mini + DSpark | `Q8_0` head + `BF16` Markov | Draft round (`n_max=3`) | 3.63 ms | **2.02 ms** | **1.80x**, identical 51/105 accepted |
+| Inkling-2-Mini + DSpark | `llama-server` (`np=1`) | Prose / Code / JSON | 66.0 / 75.8 / 73.4 t/s | **70.2 / 80.2 / 74.2 t/s** | **+6.4% / +5.7% / +1.1%**, exact SHA parity on prose/code/temp=0.7 |
+| Inkling-2-Mini + DSpark | `llama-server` (`np=8`) | Prose / Code / JSON | 141.6 / 142.6 / 150.0 t/s | **148.7 / 143.7 / 163.5 t/s** | **+5.0% / +0.8% / +9.0%** |
+| Muse-Glimmer-1.5-30B + DFlash2 | `Q4_K`, `K=6656`, `n_max=5` | `llama-server` (`np=1`/`8`) | Full head | **up to 184.6 t/s** *(JSON `np=8`)* | **+1.5% to +4.8%** across prose/code/JSON |
+
+### MTP Progression: Full LM Head → v1 FP16-LUT Shortlist → v2 Bit-Sliced 3-Bit VSpark
+
+| Model & Head | Metric | Full LM Head¹ | v1 FP16-LUT Shortlist² | v2 3-Bit VSpark² | Total vs. Full / v2 vs. v1 |
+| --- | --- | ---: | ---: | ---: | --- |
+| Qwen4-35B-A3B + MTP (`V=248k`) | MTP step (`N=1` / `N=8`) | 1.72 / 2.83 ms | 867 / 1535 us | **687 / 1272 us** | **~2.50x / ~2.22x** *(1.26x / 1.21x vs. v1)* |
+| Qwen3.8-27B + MTP (`V=248k`) | MTP step (`N=1` / `N=8`) | 3.11 / 4.10 ms | 1345 / 2442 us | **1161 / 1538 us** | **~2.68x / ~2.67x** *(1.16x / 1.59x vs. v1)* |
+
+*¹ Full LM-head MTP baselines are from the initial v1 shortlist commit (`193ba2798`, where Qwen4 `N=8` v1 LUT measured 1.65 ms vs. 1535 us in `5584ed072`); head-to-head re-runs in a single harness will live in `benchmarks/`.*
+*² Measured side-by-side in commit `5584ed072`. In the same commit, enabling `kv_unified` multi-sequence catch-up batching alongside v2 3-bit VSpark reduced unequal `np=8` catch-up latency from 3296 → 1597 us (Qwen4, 2.06x) and 9134 → 3532 us (Qwen3.8, 2.59x).*
+
+---
+
+## 8. Cross-Model Experiment Matrix
+
+To systematically answer **"which models and hardware regimes does VSpark help most?"**, the repository will run an offline simulator + live benchmark sweep across four axes:
+
+### Axis 1: Model Archetypes
+1. **Speculative draft heads:** 1-layer MTP (Qwen3.5/3.8, Qwen4, DeepSeek), block-diffusion DFlash1/DFlash2 (Gemma 4, Muse-Glimmer), Markov-head DSpark (Inkling 2, Gemma 4), Eagle3, small standalone draft models.
+2. **Ultra-sparse MoEs:** High $V \cdot K / \text{active\_body\_bytes}$ ratio (e.g., 26B–100B total / 2B–4B active with 250k vocab) for direct target decoding under greedy / pure top-$k$.
+3. **Compact dense models (0.5B–8B) with 128k–262k vocab:** Where the LM head alone is 20–45% of model weights (e.g., Qwen3.5-0.8B, Gemma4-E4B, Llama-3.2-1B/3B).
+4. **Large dense target models (27B–70B):** Expected small standalone gain (body dominates), serving as the lower-bound control group where VSpark should focus on speculative drafters rather than the target head.
+
+### Axis 2: Bit-Budget & Energy Ablations
+- Weight sketch precision: `1-bit` sign vs. `2-bit` `{-3, -1, +1, +3}`.
+- Activation precision: `b = 1, 2, 3, 4` symmetric odd bit-slicing, clipping at $2.5\sigma, 3.0\sigma, 3.5\sigma$.
+- Channel filtering: full $K$, static weight-energy top-$K_{\text{eff}}$, dynamic per-row-normalized activation-energy top-$K_{\text{eff}}$, and hybrid weight × activation energy.
+- Shortlist size: `r_per_wave` $\in \{1, 2, 4\}$ (`M ~ 0.4%–1.6%` of $V$) vs. `recall@1`, `recall@10`, `recall@16`, `recall@40`, and end-to-end speculative acceptance rate.
+
+### Axis 3: LM-Head Quantization Formats
+- `F16` / `BF16` / `FP8` / `Q8_0` / `Q6_K` / `Q4_K` — measuring both bandwidth reduction ratio and Stage-2 gather efficiency per format.
+
+### Axis 4: Hardware Regimes
+- High-BW discrete GPUs (`MI50`, `V620`, RDNA3/4, NVIDIA RTX/Datacenter), unified-memory APUs / Apple Silicon, and CPU SIMD (`AVX-512`, `AVX2`, `NEON`).
