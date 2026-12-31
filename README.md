@@ -8,7 +8,7 @@ Analogy: Imagine trying to find the sharpest photo of a red sports car in a fold
 
 Originally prototyped for speculative decoding draft heads (**MTP**, **DFlash1**, **DFlash2**, **DSpark**) in `llama.cpp` on AMD GPUs, VSpark is designed as a standalone, engine-agnostic and processor-agnostic technique—along with a portable PoC and cross-model study to find where it helps most.
 
-VSpark is a direct descendant of gufo-org/gufo's 1-bit sign shortlist (SignScoresChunkTopKernel + Q8GatherLogits). The core architecture is the same; VSpark generalizes how Stage 1 computes scores, which dimensions it reads, and what models and hardware it can target.
+VSpark is a direct descendant of gufo-org/gufo's 1-bit sign shortlist (SignScoresChunkTopKernel + Q8GatherLogits). The core architecture is the same; VSpark generalizes how Stage 1 computes scores, which dimensions it reads, and what models and hardware it can target. VSpark differs by using XOR + POPCNT instead of FP16 lookup tables, using dynamic activation skipping instead of static column truncation and Row scaling + joint additive heads.
 
 ![VSpark Two-Stage Architecture](docs/assets/vspark-architecture.png)
 
