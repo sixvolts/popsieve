@@ -4,6 +4,8 @@
 
 VSpark accelerates large-vocabulary language model output projections (`LM heads`) without retraining, fine-tuning, or pruning the vocabulary. At load time, it packs any existing FP16, BF16, FP8, or quantized LM head into a compact 1-bit (or 2-bit) sign index. At runtime, a pure bitwise pre-filter eliminates >99% of vocabulary rows in sub-millisecond time, and an exact second stage computes true logits over only the surviving shortlist.
 
+Analogy: Imagine trying to find the sharpest photo of a red sports car in a folder of 250,000 RAW 4K images. Instead of loading all 250,000 RAW files from disk, you scan 250,000 tiny 1-bit thumbnails to rule out 248,500 photos of oceans and trees, and then open only the 1,500 promising RAW files in full resolution to pick the exact winner.
+
 Originally prototyped for speculative decoding draft heads (**MTP**, **DFlash1**, **DFlash2**, **DSpark**) in `llama.cpp` on AMD GPUs, VSpark is designed as a standalone, engine-agnostic and processor-agnostic technique—along with a portable PoC and cross-model study to find where it helps most.
 
 ![VSpark Two-Stage Architecture](docs/assets/vspark-architecture.png)
