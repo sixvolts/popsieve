@@ -23,6 +23,20 @@ For an output projection $z = W x$ with vocabulary size $V$ and hidden dimension
 
 When dynamic activation-energy plane skipping streams $K_{\text{eff}} = 2560$ dims (for $k \le 10$) or $K_{\text{eff}} = 4096$ dims (for $k > 10$, e.g. DFlash2) out of $K = 5120\text{--}6656$, Stage-1 memory traffic drops an additional **1.6x–2.6x** (to **~77–126 MiB** total). Stage 2 then reads only $M \approx 1{,}000\text{--}2{,}000$ rows (<0.8% of $V$): **~2.7–10.1 MiB** for `Q4_K`/`Q8_0` (`K = 2560–5120`) or **~19–25 MiB** for `BF16` (`K = 5120–6656`).
 
+### 1.2 Lineage: Comparison to `gufo-org/gufo`'s Original 1-Bit Shortlist
+
+VSpark builds directly on the load-time 1-bit sign shortlist + exact Stage-2 rerank concept pioneered in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) (`SignScoresChunkTopKernel` + `Q8GatherLogits` for NemoChonk-Nano, `nemochonk_mega_batch.hip` multi-row reuse, and the Inkling 2 Mini 2-bit sketch findings). It generalizes that foundation along five axes:
+
+| Axis | Original `gufo` Concept | VSpark |
+| --- | --- | --- |
+| **Stage-1 scoring primitive** | 1-bit weights × FP16 activations via **shared-memory nibble LUTs** | 1-bit (or 2-bit) weights × **3-bit symmetric odd bit-sliced activations** via pure integer **`XOR + POPCNT`** |
+| **Dimension skipping** | **Static at load time:** permanently drops the lowest-energy 50% of weight columns (`kSignDims = 1536` of `3072`) | **Dynamic per micro-batch:** stores all words word-major (`[n_words + 1, V_pad]`) and streams only the top-$w_{\max}$ activation-energy words at runtime |
+| **Row magnitude scaling** | Pure sign match (assumes relatively uniform row norms) | Stores per-row `alpha_v = mean(\|W_v\|)` with exact centering before scaling, preserving ranking across uneven row norms and enabling calibrated base logits |
+| **Memory layout & diversity** | Contiguous chunks + adjacent-pair 8-byte loads | **Wave-interleaved** (`slot = wave * 256 + local`) for coalesced 128-bit loads *and* stratified BPE token diversity across waves with no global sort |
+| **Scope & head types** | NemoChonk `Q8_0`/`Q6_K` draft head in HIP | Format-, engine-, and hardware-portable; adds **joint 1b+2b additive heads** (DSpark Markov delta), mixed per-row `top_k`, and automatic exact fallback |
+
+**Tradeoff:** Retaining all sign words plus `alpha_v` uses ~2x the index memory of a static 50%-pruned sign table (e.g., ~100 MiB vs. ~50 MiB for `V=256k, K=3072`), in exchange for following non-stationary activation spikes dynamically and widening $K_{\text{eff}}$ on the fly for larger `top_k` requests without rebuilding the index. Static column pruning can still be enabled when VRAM is strictly constrained (and is included as an ablation mode in the VSpark analyzer).
+
 ---
 
 ## 2. Mathematical Formulation
@@ -109,7 +123,7 @@ VSpark replaces LUTs with **symmetric odd $b$-bit bit-sliced quantization** of $
 
 ### 3.1 Wave-Interleaved, Word-Major Index Layout
 
-Let $R_w = 256$ rows per tile/wave group (matching 4x Wave64 or 8x Wave32 on GPU, or a cache-friendly SIMD block on CPU), $n_{\text{waves}} = \lceil V / R_w \rceil$, $V_{\text{pad}} = n_{\text{waves}} \cdot R_w$, and $n_{\text{words}} = K / 32$.
+Let $R_w = 256$ rows per tile/wave group (matching 4x Wave64 or 8x Wave32 on GPU, or a cache-friendly SIMD block on CPU), $n_{\text{waves}} = \lceil V / R_w \rceil$, $V_{\text{pad}} = n_{\text{waves}} \cdot R_w$, and $n_{\text{words}} = \lceil K / 32 \rceil$.
 
 Vocabulary rows are permuted into interleaved slots:
 
@@ -117,7 +131,7 @@ Vocabulary rows are permuted into interleaved slots:
 \text{slot } s = \text{wave} \cdot R_w + \text{local} \quad \Longleftrightarrow \quad \text{orig\_row} = \text{local} \cdot n_{\text{waves}} + \text{wave}
 ```
 
-And stored **word-major** in a single contiguous `int32` array of row-major shape **`[n_words + 1, V_pad]`** *(ggml column-major `ne = [V_pad, n_words + 1]`)*.
+And stored **word-major** in a single contiguous `uint32_t` array of row-major shape **`[n_words + 1, V_pad]`** *(ggml column-major `ne = [V_pad, n_words + 1]`)*.
 - Words `0 .. n_words - 1`: `table[w * V_pad + s]` holds the 32 weight sign bits for slot $s$, word $w$.
 - Word `n_words`: `table[n_words * V_pad + s]` holds `bitcast<int32>(alpha[orig_row])`.
 - Padding slots (`orig_row >= V`) are zeroed at index build time; at runtime, any slot with `orig_row >= V_limit` is masked to $-\infty$ during top-$r$ selection.
@@ -229,31 +243,29 @@ VSpark must **never** silently alter semantics when full-vocabulary logits are r
 
 ### 6.2 Minimal Engine Integration Contract
 
-To make VSpark easy to drop into `llama.cpp`, `gufo`, `vLLM`, `SGLang`, `MLX`, or custom engines, the standalone library will expose a minimal 4-operation interface (`vspark_index` stores `V`, `V_limit`, `V_pad`, `K`, `weight_bits`, and `tile_rows` metadata):
+To make VSpark easy to drop into `llama.cpp`, `gufo`, `vLLM`, `SGLang`, `MLX`, or custom engines, the standalone C99 library (`include/vspark.h`) exposes a minimal 4-operation interface (`vspark_index` stores `V`, `V_limit`, `V_pad`, `K`, `weight_bits`, and `tile_rows` metadata):
 
 ```c
-// 1. Load-time index build (1-bit or 2-bit weight sketch from any weight format)
+// 1. Load-time index build (1-bit or 2-bit weight sketch from F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q8_K)
 vspark_status vspark_build_index(
-    const vspark_tensor * W,          // [V, K] original weights (F16/BF16/FP8/Q8_0/Q6_K/Q4_K/...)
-    const vspark_config * cfg,        // weight_bits (1|2|auto), tile_rows (256), V_limit, ...
+    const vspark_tensor * W,          // [V, K] original weights
+    const vspark_config * cfg,        // weight_bits (1|2), tile_rows (256), v_limit, two_bit_tau_ratio
     vspark_index        * out_index); // wave-interleaved [n_words + 1, V_pad] table + row scales
 
 // 2. Stage 1: Bit-sliced XOR+POPCNT shortlist
 vspark_status vspark_shortlist(
-    const vspark_index  * index,
-    const vspark_tensor * X,          // [N, K] F32/F16 activations
-    int32_t               act_bits,   // default 3 (symmetric odd)
-    int32_t               r_per_wave, // 1 or 2 candidates per wave
-    int32_t               max_words,  // dynamic X-energy plane cap (0 = all words)
-    vspark_tensor       * out_ids,    // [N, M] I32 candidate token IDs
-    void                * stream);
+    const vspark_index            * index,
+    const vspark_tensor           * X,       // [N, K] F32/F16/BF16 activations
+    const vspark_shortlist_params * params,  // act_bits (3), r_per_wave (2), max_words, energy_mode, ...
+    vspark_tensor                 * out_ids, // [N, M] I32 candidate token IDs
+    void                          * stream);
 
 // 3. Stage 2: Exact gather-GEMV rerank + per-row top-k
 vspark_status vspark_gather_rerank(
     const vspark_tensor * W,          // unmodified original weights
     const vspark_tensor * X,          // [N, K] activations
     const vspark_tensor * cand_ids,   // [N, M] I32 candidates from Stage 1
-    const int32_t       * row_k,      // [N] per-row requested k_n (1 <= k_n <= k_max)
+    const int32_t       * row_k,      // [N] optional per-row requested k_n (1 <= k_n <= k_max)
     int32_t               k_max,      // output column width (= max_n row_k[n])
     const vspark_epilog * epilog,     // optional logit_scale, softcap, bias
     vspark_tensor       * out_logits, // [N, k_max] F32 exact sorted logits
@@ -262,14 +274,13 @@ vspark_status vspark_gather_rerank(
 
 // 4. Optional: Joint additive head shortlist (DSpark / residual Markov heads)
 vspark_status vspark_joint_shortlist(
-    const vspark_tensor * approx_base, // [N, V_pad] F16 calibrated base scores (K_eff == K)
-    const vspark_index  * delta_index, // 2-bit sign+mag table + hi_cnt + scales (aligned to V_pad)
-    const vspark_tensor * H,           // [N, R] residual head input
-    const vspark_tensor * bias_perm,   // [V_pad] optional pre-permuted F32 bias
-    int32_t               act_bits,    // default 3 (symmetric odd)
-    int32_t               r_per_wave,
-    vspark_tensor       * out_ids,     // [N, M] I32 candidate token IDs
-    void                * stream);
+    const vspark_tensor           * approx_base, // [N, V_pad] F16/F32 calibrated base scores (K_eff == K)
+    const vspark_index            * delta_index, // 1b/2b sign+mag table + hi_cnt + scales (aligned to V_pad)
+    const vspark_tensor           * H,           // [N, R] F32/F16/BF16 residual head input
+    const float                   * bias_perm,   // [V_pad] optional pre-permuted F32 bias
+    const vspark_shortlist_params * params,      // act_bits, r_per_wave, max_words, energy_mode, ...
+    vspark_tensor                 * out_ids,     // [N, M] I32 candidate token IDs
+    void                          * stream);
 ```
 
 ---

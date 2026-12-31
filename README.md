@@ -31,7 +31,19 @@ Modern LLMs ship with 128k–262k token vocabularies and wide hidden states (`K 
    - **Speculative decoding** is mathematically lossless—the target model still verifies every drafted token against its full distribution.
    - **Direct target decoding** produces exact logits for all shortlisted tokens under greedy (`k = 1`) and pure top-`k` sampling (subject to Stage-1 recall), and automatically falls back to the full LM head whenever full-vocabulary normalization or penalties are required (`top_p`, `min_p`, `n_probs`, full-vocab grammars/penalties, or large `k`).
 
-See **[docs/deepdive.md](docs/deepdive.md)** for the full mathematical formulation, memory layout, joint additive heads, 1-bit vs. 2-bit weight sketches, hardware mappings, and engine contract.
+See **[docs/deepdive.md](docs/deepdive.md)** for the full mathematical formulation, memory layout, comparison to `gufo`'s original 1-bit shortlist, joint additive heads, 1-bit vs. 2-bit weight sketches, hardware mappings, and engine contract.
+
+### Quick Intuition (4-Number Example)
+
+Think of the full LM head as a giant folder of **250,000 4K RAW photos** and VSpark's 1-bit index as **tiny black-and-white thumbnails** generated once when you load the model.
+
+Suppose a single vocabulary token's weight row has 4 numbers: `W_v = [+0.82, -0.14, -1.35, +0.49]`:
+- **Sign bits (`1` for ≥ 0, `0` for < 0):** `1 0 0 1` — just **4 bits** instead of 64 bits (FP16) or 32 bits (Q8_0).
+- **One row scale (`alpha_v` = mean magnitude):** `(0.82 + 0.14 + 1.35 + 0.49) / 4 = 0.70` — one `float32` shared across the entire 2,048–8,192 element row.
+
+At runtime, the incoming activation `x` is bucketed on the fly into 3-bit signed levels (`-7` to `+7`), and VSpark checks whether each token's signs agree with `x` using integer **`XOR + POPCNT`** (32 dimensions per instruction, zero floating-point multiplies). That rough thumbnail pass eliminates >99% of tokens; **Stage 2** then pulls the unmodified, full-precision weights for only the ~1,000–2,000 surviving candidates to compute exact logits.
+
+If a particular model's weights have heavy outliers where 1-bit thumbnails miss too many candidates, VSpark's **2-bit mode** adds a second "large vs. small" bit per weight (`{-3, -1, +1, +3}`), keeping the same bitwise `XOR + AND + POPCNT` core while staying ~2.2x–7.9x smaller than the original head.
 
 ---
 
@@ -62,10 +74,27 @@ Measured in our initial `llama.cpp` AMD HIP prototype on Radeon Pro V620 (`gfx10
 
 ---
 
+## Quick Start (Reference C99 Library & Model Analyzer)
+
+Requires a C99 compiler (`gcc`/`clang`), `cmake`, and Python 3 + `numpy` (no `gguf`, `safetensors`, or `torch` packages required):
+
+```bash
+# 1. Build portable C99 reference library (libvspark.so / libvspark.a) and run tests
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build --output-on-failure
+python3 tests/test_python.py
+
+# 2. Analyze any local GGUF (single or split) or Safetensors LM head
+python3 python/vspark_analyze.py --quick /path/to/model.gguf
+python3 python/vspark_analyze.py --quick /path/to/model.gguf --activations hidden_states.npy
+```
+
+---
+
 ## Roadmap
 
 - [x] High-level overview (`README.md`) & technical deep dive ([`docs/deepdive.md`](docs/deepdive.md))
-- [ ] **Portable Reference & Simulator (`reference/`, `python/`):** C99/C++ reference + offline GGUF/Safetensors recall@k and bandwidth analyzer across 1b/2b weights and 1b–4b activations
+- [x] **Portable Reference & Simulator (`include/`, `reference/`, `python/`):** C99 reference library (`F32`/`F16`/`BF16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`), unit tests, and zero-dependency GGUF/Safetensors recall@k + bandwidth analyzer across 1b/2b weights and 1b–4b activations
 - [ ] **Multi-Backend PoCs (`backends/`):** Standalone CPU SIMD + HIP / CUDA / Metal / Vulkan microbenchmarks and parity tests
 - [ ] **Cross-Model Study (`benchmarks/`):** Systematic evaluation across speculative drafters, ultra-sparse MoEs, and compact large-vocab dense models
 
