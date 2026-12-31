@@ -2,9 +2,9 @@
 #define _POSIX_C_SOURCE 199309L
 #endif
 
-#include "vspark.h"
-#include "vspark_cpu_simd.h"
-#include "../../reference/vspark_dequant.h"
+#include "popsieve.h"
+#include "popsieve_cpu_simd.h"
+#include "../../reference/popsieve_dequant.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -46,39 +46,39 @@ static int verify_parity(void) {
     X[9  * K + 3] = NAN;
     X[10 * K + 7] = INFINITY;
 
-    vspark_tensor tW = { W, VSPARK_DTYPE_F32, V, K, 0 };
-    vspark_tensor tX = { X, VSPARK_DTYPE_F32, N, K, 0 };
+    popsieve_tensor tW = { W, POPSIEVE_DTYPE_F32, V, K, 0 };
+    popsieve_tensor tX = { X, POPSIEVE_DTYPE_F32, N, K, 0 };
 
-    vspark_energy_mode modes[] = {
-        VSPARK_ENERGY_FULL, VSPARK_ENERGY_DYNAMIC_X, VSPARK_ENERGY_STATIC_W, VSPARK_ENERGY_HYBRID
+    popsieve_energy_mode modes[] = {
+        POPSIEVE_ENERGY_FULL, POPSIEVE_ENERGY_DYNAMIC_X, POPSIEVE_ENERGY_STATIC_W, POPSIEVE_ENERGY_HYBRID
     };
 
     for (int wb = 1; wb <= 2; ++wb) {
-        vspark_config cfg = vspark_default_config();
+        popsieve_config cfg = popsieve_default_config();
         cfg.weight_bits = wb;
         cfg.v_limit     = 1250;
-        vspark_index idx;
-        if (vspark_build_index(&tW, &cfg, &idx) != VSPARK_OK) return 1;
+        popsieve_index idx;
+        if (popsieve_build_index(&tW, &cfg, &idx) != POPSIEVE_OK) return 1;
 
         for (int ab = 1; ab <= 4; ++ab) {
             for (int r = 1; r <= 2; ++r) {
                 for (size_t mi = 0; mi < 4; ++mi) {
-                    vspark_shortlist_params p = vspark_default_shortlist_params();
+                    popsieve_shortlist_params p = popsieve_default_shortlist_params();
                     p.act_bits    = ab;
                     p.clip_sigma  = (ab == 4) ? 6.0f : 3.0f;
                     p.r_per_wave  = r;
                     p.energy_mode = modes[mi];
-                    p.max_words   = (modes[mi] == VSPARK_ENERGY_FULL) ? 0 : 4;
+                    p.max_words   = (modes[mi] == POPSIEVE_ENERGY_FULL) ? 0 : 4;
 
                     int32_t M = p.r_per_wave * idx.n_waves;
                     int32_t * ref_ids  = (int32_t *)malloc((size_t)N * (size_t)M * sizeof(int32_t));
                     int32_t * simd_ids = (int32_t *)malloc((size_t)N * (size_t)M * sizeof(int32_t));
                     if (!ref_ids || !simd_ids) return 1;
-                    vspark_tensor t_ref  = { ref_ids,  VSPARK_DTYPE_I32, N, M, 0 };
-                    vspark_tensor t_simd = { simd_ids, VSPARK_DTYPE_I32, N, M, 0 };
+                    popsieve_tensor t_ref  = { ref_ids,  POPSIEVE_DTYPE_I32, N, M, 0 };
+                    popsieve_tensor t_simd = { simd_ids, POPSIEVE_DTYPE_I32, N, M, 0 };
 
-                    if (vspark_shortlist(&idx, &tX, &p, &t_ref, NULL) != VSPARK_OK) return 1;
-                    if (vspark_shortlist_cpu_simd(&idx, &tX, &p, &t_simd) != VSPARK_OK) return 1;
+                    if (popsieve_shortlist(&idx, &tX, &p, &t_ref, NULL) != POPSIEVE_OK) return 1;
+                    if (popsieve_shortlist_cpu_simd(&idx, &tX, &p, &t_simd) != POPSIEVE_OK) return 1;
 
                     for (int32_t i = 0; i < N * M; ++i) {
                         if (ref_ids[i] != simd_ids[i]) {
@@ -97,32 +97,32 @@ static int verify_parity(void) {
         uint16_t * xf16  = (uint16_t *)malloc((size_t)K * sizeof(uint16_t));
         uint16_t * xbf16 = (uint16_t *)malloc((size_t)K * sizeof(uint16_t));
         for (int32_t j = 0; j < K; ++j) {
-            xf16[j]  = vspark_fp32_to_fp16(X[j]);
-            xbf16[j] = vspark_fp32_to_bf16(X[j]);
+            xf16[j]  = popsieve_fp32_to_fp16(X[j]);
+            xbf16[j] = popsieve_fp32_to_bf16(X[j]);
         }
-        vspark_tensor t_f16  = { xf16,  VSPARK_DTYPE_F16,  1, K, 0 };
-        vspark_tensor t_bf16 = { xbf16, VSPARK_DTYPE_BF16, 1, K, 0 };
+        popsieve_tensor t_f16  = { xf16,  POPSIEVE_DTYPE_F16,  1, K, 0 };
+        popsieve_tensor t_bf16 = { xbf16, POPSIEVE_DTYPE_BF16, 1, K, 0 };
         int32_t M = 2 * idx.n_waves;
         int32_t * r1 = (int32_t *)malloc((size_t)M * sizeof(int32_t));
         int32_t * s1 = (int32_t *)malloc((size_t)M * sizeof(int32_t));
-        vspark_tensor tr1 = { r1, VSPARK_DTYPE_I32, 1, M, 0 };
-        vspark_tensor ts1 = { s1, VSPARK_DTYPE_I32, 1, M, 0 };
-        vspark_shortlist_params pf = vspark_default_shortlist_params();
-        if (vspark_shortlist(&idx, &t_f16, &pf, &tr1, NULL) != VSPARK_OK) return 1;
-        if (vspark_shortlist_cpu_simd(&idx, &t_f16, &pf, &ts1) != VSPARK_OK) return 1;
+        popsieve_tensor tr1 = { r1, POPSIEVE_DTYPE_I32, 1, M, 0 };
+        popsieve_tensor ts1 = { s1, POPSIEVE_DTYPE_I32, 1, M, 0 };
+        popsieve_shortlist_params pf = popsieve_default_shortlist_params();
+        if (popsieve_shortlist(&idx, &t_f16, &pf, &tr1, NULL) != POPSIEVE_OK) return 1;
+        if (popsieve_shortlist_cpu_simd(&idx, &t_f16, &pf, &ts1) != POPSIEVE_OK) return 1;
         if (memcmp(r1, s1, (size_t)M * sizeof(int32_t)) != 0) return 1;
-        if (vspark_shortlist(&idx, &t_bf16, &pf, &tr1, NULL) != VSPARK_OK) return 1;
-        if (vspark_shortlist_cpu_simd(&idx, &t_bf16, &pf, &ts1) != VSPARK_OK) return 1;
+        if (popsieve_shortlist(&idx, &t_bf16, &pf, &tr1, NULL) != POPSIEVE_OK) return 1;
+        if (popsieve_shortlist_cpu_simd(&idx, &t_bf16, &pf, &ts1) != POPSIEVE_OK) return 1;
         if (memcmp(r1, s1, (size_t)M * sizeof(int32_t)) != 0) return 1;
         free(r1); free(s1); free(xf16); free(xbf16);
 
-        vspark_free_index(&idx);
+        popsieve_free_index(&idx);
     }
 
     free(W);
     free(X);
     printf("PASS: CPU SIMD (%s) 100%% bit-exact parity vs C99 reference (1b/2b, 1..4b acts, full/dyn_x/static_w/hybrid, N=11, r=1..2, F16/BF16, zero/NaN/Inf, K=173)\n",
-           vspark_cpu_simd_name());
+           popsieve_cpu_simd_name());
     return 0;
 }
 
@@ -156,26 +156,26 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     for (int32_t w = 0; w < n_words; ++w) { we[w] = 1.0f; swo[w] = w; }
     for (int32_t i = 0; i < N * K; ++i) X[i] = rng_f32() * 2.0f;
 
-    vspark_index idx1 = {0};
+    popsieve_index idx1 = {0};
     idx1.V = V; idx1.V_limit = V; idx1.V_pad = V_pad; idx1.K = K;
     idx1.n_words = n_words; idx1.n_waves = n_waves; idx1.tile_rows = Rw;
     idx1.weight_bits = 1; idx1.sign_table = sign_t; idx1.mag_table = NULL;
     idx1.word_w_energy = we; idx1.static_word_order = swo;
 
-    vspark_index idx2 = idx1;
+    popsieve_index idx2 = idx1;
     idx2.weight_bits = 2; idx2.mag_table = mag_t;
 
     int32_t M = 2 * n_waves;
-    vspark_tensor tX = { X, VSPARK_DTYPE_F32, N, K, 0 };
-    vspark_tensor tO = { out_ids, VSPARK_DTYPE_I32, N, M, 0 };
+    popsieve_tensor tX = { X, POPSIEVE_DTYPE_F32, N, K, 0 };
+    popsieve_tensor tO = { out_ids, POPSIEVE_DTYPE_I32, N, M, 0 };
 
     printf("\n=== CPU Benchmark (%s): %s [V=%d, K=%d, N=%d] ===\n",
-           vspark_cpu_simd_name(), label, V, K, N);
+           popsieve_cpu_simd_name(), label, V, K, N);
     printf("| Config                  | Bytes/step | C99 Ref (ms) | %s SIMD (ms) | Speedup | Eff BW (GB/s) |\n",
-           vspark_cpu_simd_name());
+           popsieve_cpu_simd_name());
     printf("| ----------------------- | ---------: | -----------: | ------------: | ------: | ------------: |\n");
 
-    struct { const char * name; const vspark_index * idx; int ab; float sig; int mw; } cfgs[] = {
+    struct { const char * name; const popsieve_index * idx; int ab; float sig; int mw; } cfgs[] = {
         { "1b / 3b@3s / full",       &idx1, 3, 3.0f, 0 },
         { "1b / 4b@6s / full",       &idx1, 4, 6.0f, 0 },
         { "1b / 3b@3s / 50% dyn_x",  &idx1, 3, 3.0f, n_words / 2 },
@@ -186,28 +186,28 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
 
     int rc = 0;
     for (size_t ci = 0; ci < sizeof(cfgs)/sizeof(cfgs[0]); ++ci) {
-        vspark_shortlist_params p = vspark_default_shortlist_params();
+        popsieve_shortlist_params p = popsieve_default_shortlist_params();
         p.act_bits    = cfgs[ci].ab;
         p.clip_sigma  = cfgs[ci].sig;
         p.r_per_wave  = 2;
         p.max_words   = cfgs[ci].mw;
-        p.energy_mode = (cfgs[ci].mw > 0) ? VSPARK_ENERGY_DYNAMIC_X : VSPARK_ENERGY_FULL;
+        p.energy_mode = (cfgs[ci].mw > 0) ? POPSIEVE_ENERGY_DYNAMIC_X : POPSIEVE_ENERGY_FULL;
 
-        if (vspark_shortlist(cfgs[ci].idx, &tX, &p, &tO, NULL) != VSPARK_OK ||
-            vspark_shortlist_cpu_simd(cfgs[ci].idx, &tX, &p, &tO) != VSPARK_OK) {
+        if (popsieve_shortlist(cfgs[ci].idx, &tX, &p, &tO, NULL) != POPSIEVE_OK ||
+            popsieve_shortlist_cpu_simd(cfgs[ci].idx, &tX, &p, &tO) != POPSIEVE_OK) {
             rc = 1;
             break;
         }
 
         double t0 = now_ms();
         for (int it = 0; it < iters; ++it) {
-            if (vspark_shortlist(cfgs[ci].idx, &tX, &p, &tO, NULL) != VSPARK_OK) { rc = 1; break; }
+            if (popsieve_shortlist(cfgs[ci].idx, &tX, &p, &tO, NULL) != POPSIEVE_OK) { rc = 1; break; }
         }
         double ref_ms = (now_ms() - t0) / (double)iters;
 
         t0 = now_ms();
         for (int it = 0; it < iters; ++it) {
-            if (vspark_shortlist_cpu_simd(cfgs[ci].idx, &tX, &p, &tO) != VSPARK_OK) { rc = 1; break; }
+            if (popsieve_shortlist_cpu_simd(cfgs[ci].idx, &tX, &p, &tO) != POPSIEVE_OK) { rc = 1; break; }
         }
         double simd_ms = (now_ms() - t0) / (double)iters;
         if (rc != 0) break;

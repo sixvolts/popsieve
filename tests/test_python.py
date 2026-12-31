@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for VSpark Python I/O (GGUF & Safetensors), bindings, and offline analyzer."""
+"""Unit tests for PopSieve Python I/O (GGUF & Safetensors), bindings, and offline analyzer."""
 
 from __future__ import annotations
 
@@ -14,16 +14,16 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
-from vspark_analyze import _discover_models, analyze_model  # noqa: E402
-from vspark_baselines import (                              # noqa: E402
+from popsieve_analyze import _discover_models, analyze_model  # noqa: E402
+from popsieve_baselines import (                              # noqa: E402
     OrthogonalHadamard,
     _fwht_blocks_inplace,
     eval_cluster_routing,
     eval_low_rank_svd,
     eval_static_vocab_pruning,
 )
-from vspark_io import load_lm_head                          # noqa: E402
-from vspark_lib import VSparkLib                            # noqa: E402
+from popsieve_io import load_lm_head                        # noqa: E402
+from popsieve_lib import PopSieveLib                        # noqa: E402
 
 
 def _pack_gguf_str(s: str) -> bytes:
@@ -94,7 +94,7 @@ def test_gguf_safetensors_and_sharding() -> None:
     rng = np.random.default_rng(123)
     V, K = 1024, 256
     W = rng.standard_normal((V, K)).astype(np.float32) * 0.25
-    lib = VSparkLib()
+    lib = PopSieveLib()
 
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)

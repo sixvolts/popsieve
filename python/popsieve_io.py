@@ -11,33 +11,33 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-# Matches VSPARK_DTYPE_* enum in include/vspark.h
-VSPARK_DTYPE_F32 = 0
-VSPARK_DTYPE_F16 = 1
-VSPARK_DTYPE_BF16 = 2
-VSPARK_DTYPE_Q4_0 = 3
-VSPARK_DTYPE_Q8_0 = 4
-VSPARK_DTYPE_Q4_K = 5
-VSPARK_DTYPE_Q5_K = 6
-VSPARK_DTYPE_Q6_K = 7
-VSPARK_DTYPE_Q8_K = 8
+# Matches POPSIEVE_DTYPE_* enum in include/popsieve.h
+POPSIEVE_DTYPE_F32 = 0
+POPSIEVE_DTYPE_F16 = 1
+POPSIEVE_DTYPE_BF16 = 2
+POPSIEVE_DTYPE_Q4_0 = 3
+POPSIEVE_DTYPE_Q8_0 = 4
+POPSIEVE_DTYPE_Q4_K = 5
+POPSIEVE_DTYPE_Q5_K = 6
+POPSIEVE_DTYPE_Q6_K = 7
+POPSIEVE_DTYPE_Q8_K = 8
 
-# GGML tensor type IDs -> (name, vspark_dtype or None, block_elems, block_bytes)
+# GGML tensor type IDs -> (name, popsieve_dtype or None, block_elems, block_bytes)
 GGML_TYPES: Dict[int, Tuple[str, Optional[int], int, int]] = {
-    0:  ("F32",     VSPARK_DTYPE_F32,  1,   4),
-    1:  ("F16",     VSPARK_DTYPE_F16,  1,   2),
-    2:  ("Q4_0",    VSPARK_DTYPE_Q4_0, 32,  18),
+    0:  ("F32",     POPSIEVE_DTYPE_F32,  1,   4),
+    1:  ("F16",     POPSIEVE_DTYPE_F16,  1,   2),
+    2:  ("Q4_0",    POPSIEVE_DTYPE_Q4_0, 32,  18),
     3:  ("Q4_1",    None,              32,  20),
     6:  ("Q5_0",    None,              32,  22),
     7:  ("Q5_1",    None,              32,  24),
-    8:  ("Q8_0",    VSPARK_DTYPE_Q8_0, 32,  34),
+    8:  ("Q8_0",    POPSIEVE_DTYPE_Q8_0, 32,  34),
     9:  ("Q8_1",    None,              32,  36),
     10: ("Q2_K",    None,              256, 84),
     11: ("Q3_K",    None,              256, 110),
-    12: ("Q4_K",    VSPARK_DTYPE_Q4_K, 256, 144),
-    13: ("Q5_K",    VSPARK_DTYPE_Q5_K, 256, 176),
-    14: ("Q6_K",    VSPARK_DTYPE_Q6_K, 256, 210),
-    15: ("Q8_K",    VSPARK_DTYPE_Q8_K, 256, 292),
+    12: ("Q4_K",    POPSIEVE_DTYPE_Q4_K, 256, 144),
+    13: ("Q5_K",    POPSIEVE_DTYPE_Q5_K, 256, 176),
+    14: ("Q6_K",    POPSIEVE_DTYPE_Q6_K, 256, 210),
+    15: ("Q8_K",    POPSIEVE_DTYPE_Q8_K, 256, 292),
     16: ("IQ2_XXS", None,              256, 66),
     17: ("IQ2_XS",  None,              256, 74),
     18: ("IQ3_XXS", None,              256, 98),
@@ -52,7 +52,7 @@ GGML_TYPES: Dict[int, Tuple[str, Optional[int], int, int]] = {
     27: ("I64",     None,              1,   8),
     28: ("F64",     None,              1,   8),
     29: ("IQ1_M",   None,              256, 56),
-    30: ("BF16",    VSPARK_DTYPE_BF16, 1,   2),
+    30: ("BF16",    POPSIEVE_DTYPE_BF16, 1,   2),
     34: ("TQ1_0",   None,              256, 54),
     35: ("TQ2_0",   None,              256, 66),
     39: ("MXFP4",   None,              32,  17),
@@ -61,9 +61,9 @@ GGML_TYPES: Dict[int, Tuple[str, Optional[int], int, int]] = {
 }
 
 SAFETENSORS_DTYPES: Dict[str, Tuple[int, int]] = {
-    "F32":  (VSPARK_DTYPE_F32, 4),
-    "F16":  (VSPARK_DTYPE_F16, 2),
-    "BF16": (VSPARK_DTYPE_BF16, 2),
+    "F32":  (POPSIEVE_DTYPE_F32, 4),
+    "F16":  (POPSIEVE_DTYPE_F16, 2),
+    "BF16": (POPSIEVE_DTYPE_BF16, 2),
 }
 
 DEFAULT_HEAD_CANDIDATES = (
@@ -83,7 +83,7 @@ class TensorInfo:
     file_path: Path
     shape: Tuple[int, ...]  # [rows, cols] in row-major (GGUF reversed from ne[])
     ggml_type_name: str
-    vspark_dtype: Optional[int]
+    popsieve_dtype: Optional[int]
     data_offset: int        # Absolute byte offset in file_path
     nbytes: int
 
@@ -96,7 +96,7 @@ class LoadedHead:
     V: int
     K: int
     dtype_name: str
-    vspark_dtype: int
+    popsieve_dtype: int
     head_bytes: int
     total_model_bytes: int
     active_model_bytes_est: int
@@ -258,7 +258,7 @@ def _parse_single_gguf(path: Path) -> Tuple[Dict[str, Any], List[TensorInfo]]:
                 file_path=path,
                 shape=row_major_shape,
                 ggml_type_name=tname,
-                vspark_dtype=vdtype,
+                popsieve_dtype=vdtype,
                 data_offset=abs_off,
                 nbytes=nbytes,
             ))
@@ -371,14 +371,14 @@ def _load_gguf_head(path: Path, tensor_name: Optional[str] = None) -> LoadedHead
     total_bytes, active_bytes = _estimate_active_bytes(all_tensors, expert_count, expert_used, chosen.name)
     if len(chosen.shape) != 2:
         raise ValueError(f"Tensor {chosen.name!r} has non-2D shape {chosen.shape}")
-    if chosen.vspark_dtype is None:
+    if chosen.popsieve_dtype is None:
         raise ValueError(
             f"Tensor {chosen.name!r} has unsupported dtype {chosen.ggml_type_name} "
             f"(supported: F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, Q8_K)"
         )
 
     V, K = chosen.shape
-    blk_info = next((v for v in GGML_TYPES.values() if v[1] == chosen.vspark_dtype), None)
+    blk_info = next((v for v in GGML_TYPES.values() if v[1] == chosen.popsieve_dtype), None)
     if blk_info is None or V <= 0 or K <= 0 or K % blk_info[2] != 0:
         raise ValueError(f"Tensor {chosen.name!r} has incompatible shape {chosen.shape} for dtype {chosen.ggml_type_name}")
     expected_bytes = V * (K // blk_info[2]) * blk_info[3]
@@ -411,7 +411,7 @@ def _load_gguf_head(path: Path, tensor_name: Optional[str] = None) -> LoadedHead
         V=chosen.shape[0],
         K=chosen.shape[1],
         dtype_name=chosen.ggml_type_name,
-        vspark_dtype=chosen.vspark_dtype,
+        popsieve_dtype=chosen.popsieve_dtype,
         head_bytes=chosen.nbytes,
         total_model_bytes=total_bytes,
         active_model_bytes_est=active_bytes,
@@ -446,7 +446,7 @@ def _parse_single_safetensors(path: Path) -> List[TensorInfo]:
                 file_path=path,
                 shape=shape,
                 ggml_type_name=dt_str,
-                vspark_dtype=vdt,
+                popsieve_dtype=vdt,
                 data_offset=data_start + int(start),
                 nbytes=int(end) - int(start),
             ))
@@ -525,7 +525,7 @@ def _load_safetensors_head(path: Path, tensor_name: Optional[str] = None) -> Loa
     _, active_bytes = _estimate_active_bytes(all_tensors, expert_count, expert_used, chosen.name)
     if len(chosen.shape) != 2:
         raise ValueError(f"Tensor {chosen.name!r} has non-2D shape {chosen.shape}")
-    if chosen.vspark_dtype is None:
+    if chosen.popsieve_dtype is None:
         raise ValueError(f"Tensor {chosen.name!r} has unsupported dtype {chosen.ggml_type_name}")
 
     V, K = chosen.shape
@@ -559,7 +559,7 @@ def _load_safetensors_head(path: Path, tensor_name: Optional[str] = None) -> Loa
         V=chosen.shape[0],
         K=chosen.shape[1],
         dtype_name=chosen.ggml_type_name,
-        vspark_dtype=chosen.vspark_dtype,
+        popsieve_dtype=chosen.popsieve_dtype,
         head_bytes=chosen.nbytes,
         total_model_bytes=total_bytes,
         active_model_bytes_est=active_bytes,

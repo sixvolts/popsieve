@@ -1,6 +1,6 @@
-#include "vspark.h"
-#include "vspark_hip.h"
-#include "../../reference/vspark_dequant.h"
+#include "popsieve.h"
+#include "popsieve_hip.h"
+#include "../../reference/popsieve_dequant.h"
 
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -29,10 +29,10 @@ static float rng_f32(void) {
     } \
 } while (0)
 
-#define VS_CHECK(call) do { \
-    vspark_status s_ = (call); \
-    if (s_ != VSPARK_OK) { \
-        fprintf(stderr, "VSpark error %s:%d: %s\n", __FILE__, __LINE__, vspark_status_str(s_)); \
+#define PS_CHECK(call) do { \
+    popsieve_status s_ = (call); \
+    if (s_ != POPSIEVE_OK) { \
+        fprintf(stderr, "PopSieve error %s:%d: %s\n", __FILE__, __LINE__, popsieve_status_str(s_)); \
         return 1; \
     } \
 } while (0)
@@ -59,41 +59,41 @@ static int verify_parity(void) {
         HIP_CHECK(hipMemcpy(d_W, W.data(), W.size() * sizeof(float), hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(d_X, X.data(), X.size() * sizeof(float), hipMemcpyHostToDevice));
 
-        vspark_tensor tW = { W.data(), VSPARK_DTYPE_F32, V, K, 0 };
-        vspark_tensor tX = { X.data(), VSPARK_DTYPE_F32, N, K, 0 };
+        popsieve_tensor tW = { W.data(), POPSIEVE_DTYPE_F32, V, K, 0 };
+        popsieve_tensor tX = { X.data(), POPSIEVE_DTYPE_F32, N, K, 0 };
 
-        vspark_energy_mode modes[] = {
-            VSPARK_ENERGY_FULL, VSPARK_ENERGY_DYNAMIC_X, VSPARK_ENERGY_STATIC_W, VSPARK_ENERGY_HYBRID
+        popsieve_energy_mode modes[] = {
+            POPSIEVE_ENERGY_FULL, POPSIEVE_ENERGY_DYNAMIC_X, POPSIEVE_ENERGY_STATIC_W, POPSIEVE_ENERGY_HYBRID
         };
 
         for (int wb = 1; wb <= 2; ++wb) {
-            vspark_config cfg = vspark_default_config();
+            popsieve_config cfg = popsieve_default_config();
             cfg.weight_bits = wb;
             cfg.v_limit     = 1250;
-            vspark_index h_idx;
-            VS_CHECK(vspark_build_index(&tW, &cfg, &h_idx));
-            vspark_hip_index d_idx;
-            VS_CHECK(vspark_hip_upload_index(&h_idx, &d_idx));
+            popsieve_index h_idx;
+            PS_CHECK(popsieve_build_index(&tW, &cfg, &h_idx));
+            popsieve_hip_index d_idx;
+            PS_CHECK(popsieve_hip_upload_index(&h_idx, &d_idx));
 
             for (int ab = 2; ab <= 4; ++ab) {
                 for (int r = 1; r <= 2; ++r) {
                     for (size_t mi = 0; mi < 4; ++mi) {
-                        vspark_shortlist_params p = vspark_default_shortlist_params();
+                        popsieve_shortlist_params p = popsieve_default_shortlist_params();
                         p.act_bits    = ab;
                         p.clip_sigma  = (ab == 4) ? 6.0f : 3.0f;
                         p.r_per_wave  = r;
                         p.energy_mode = modes[mi];
-                        p.max_words   = (modes[mi] == VSPARK_ENERGY_FULL) ? 0 : 4;
+                        p.max_words   = (modes[mi] == POPSIEVE_ENERGY_FULL) ? 0 : 4;
 
                         int32_t M = p.r_per_wave * h_idx.n_waves;
                         std::vector<int32_t> ref_ids((size_t)N * M), gpu_ids((size_t)N * M);
-                        vspark_tensor t_ref = { ref_ids.data(), VSPARK_DTYPE_I32, N, M, 0 };
+                        popsieve_tensor t_ref = { ref_ids.data(), POPSIEVE_DTYPE_I32, N, M, 0 };
 
-                        VS_CHECK(vspark_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
+                        PS_CHECK(popsieve_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
 
                         int32_t * d_cids = nullptr;
                         HIP_CHECK(hipMalloc(&d_cids, (size_t)N * M * sizeof(int32_t)));
-                        VS_CHECK(vspark_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
+                        PS_CHECK(popsieve_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
                         HIP_CHECK(hipMemcpy(gpu_ids.data(), d_cids, (size_t)N * M * sizeof(int32_t), hipMemcpyDeviceToHost));
 
                         for (size_t i = 0; i < ref_ids.size(); ++i) {
@@ -114,16 +114,16 @@ static int verify_parity(void) {
                             const int32_t k_max = 10;
                             std::vector<float>   ref_l((size_t)N * k_max), gpu_l((size_t)N * k_max);
                             std::vector<int32_t> ref_i((size_t)N * k_max), gpu_i((size_t)N * k_max);
-                            vspark_tensor t_rl = { ref_l.data(), VSPARK_DTYPE_F32, N, k_max, 0 };
-                            vspark_tensor t_ri = { ref_i.data(), VSPARK_DTYPE_I32, N, k_max, 0 };
-                            VS_CHECK(vspark_gather_rerank(&tW, &tX, &t_ref, nullptr, k_max, nullptr, &t_rl, &t_ri, nullptr));
+                            popsieve_tensor t_rl = { ref_l.data(), POPSIEVE_DTYPE_F32, N, k_max, 0 };
+                            popsieve_tensor t_ri = { ref_i.data(), POPSIEVE_DTYPE_I32, N, k_max, 0 };
+                            PS_CHECK(popsieve_gather_rerank(&tW, &tX, &t_ref, nullptr, k_max, nullptr, &t_rl, &t_ri, nullptr));
 
                             float * d_sc = nullptr, * d_ol = nullptr;
                             int32_t * d_oi = nullptr;
                             HIP_CHECK(hipMalloc(&d_sc, (size_t)N * M * sizeof(float)));
                             HIP_CHECK(hipMalloc(&d_ol, (size_t)N * k_max * sizeof(float)));
                             HIP_CHECK(hipMalloc(&d_oi, (size_t)N * k_max * sizeof(int32_t)));
-                            VS_CHECK(vspark_hip_gather_rerank(d_W, VSPARK_DTYPE_F32, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
+                            PS_CHECK(popsieve_hip_gather_rerank(d_W, POPSIEVE_DTYPE_F32, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
                             HIP_CHECK(hipMemcpy(gpu_l.data(), d_ol, (size_t)N * k_max * sizeof(float), hipMemcpyDeviceToHost));
                             HIP_CHECK(hipMemcpy(gpu_i.data(), d_oi, (size_t)N * k_max * sizeof(int32_t), hipMemcpyDeviceToHost));
 
@@ -143,8 +143,8 @@ static int verify_parity(void) {
                     }
                 }
             }
-            vspark_hip_free_index(&d_idx);
-            vspark_free_index(&h_idx);
+            popsieve_hip_free_index(&d_idx);
+            popsieve_free_index(&h_idx);
         }
         HIP_CHECK(hipFree(d_W));
         HIP_CHECK(hipFree(d_X));
@@ -158,13 +158,13 @@ static int verify_parity(void) {
         const int32_t M = 13; /* deliberately not a multiple of 8 */
         const int32_t k_max = 12;
 
-        size_t row_sz = vspark_row_bytes(VSPARK_DTYPE_Q8_0, K);
+        size_t row_sz = popsieve_row_bytes(POPSIEVE_DTYPE_Q8_0, K);
         std::vector<uint8_t> W_q8((size_t)V * row_sz);
         for (int32_t v = 0; v < V; ++v) {
             uint8_t * rp = W_q8.data() + (size_t)v * row_sz;
             for (int32_t b = 0; b < K / 32; ++b) {
-                uint8_t * blk = rp + (size_t)b * VSPARK_SZ_Q8_0;
-                uint16_t dh = vspark_fp32_to_fp16(0.03f + 0.01f * (float)(b & 3));
+                uint8_t * blk = rp + (size_t)b * POPSIEVE_SZ_Q8_0;
+                uint16_t dh = popsieve_fp32_to_fp16(0.03f + 0.01f * (float)(b & 3));
                 blk[0] = (uint8_t)(dh & 0xFFu);
                 blk[1] = (uint8_t)(dh >> 8);
                 int8_t * qs = (int8_t *)(blk + 2);
@@ -180,14 +180,14 @@ static int verify_parity(void) {
             cids[n * M + M - 1] = V + 3; /* must be filtered out, leaving -1 in tail slot 11 */
         }
 
-        vspark_tensor tW  = { W_q8.data(), VSPARK_DTYPE_Q8_0, V, K, 0 };
-        vspark_tensor tX  = { X.data(),    VSPARK_DTYPE_F32,  N, K, 0 };
-        vspark_tensor tC  = { cids.data(), VSPARK_DTYPE_I32,  N, M, 0 };
+        popsieve_tensor tW  = { W_q8.data(), POPSIEVE_DTYPE_Q8_0, V, K, 0 };
+        popsieve_tensor tX  = { X.data(),    POPSIEVE_DTYPE_F32,  N, K, 0 };
+        popsieve_tensor tC  = { cids.data(), POPSIEVE_DTYPE_I32,  N, M, 0 };
         std::vector<float>   ref_l((size_t)N * k_max), gpu_l((size_t)N * k_max);
         std::vector<int32_t> ref_i((size_t)N * k_max), gpu_i((size_t)N * k_max);
-        vspark_tensor t_rl = { ref_l.data(), VSPARK_DTYPE_F32, N, k_max, 0 };
-        vspark_tensor t_ri = { ref_i.data(), VSPARK_DTYPE_I32, N, k_max, 0 };
-        VS_CHECK(vspark_gather_rerank(&tW, &tX, &tC, nullptr, k_max, nullptr, &t_rl, &t_ri, nullptr));
+        popsieve_tensor t_rl = { ref_l.data(), POPSIEVE_DTYPE_F32, N, k_max, 0 };
+        popsieve_tensor t_ri = { ref_i.data(), POPSIEVE_DTYPE_I32, N, k_max, 0 };
+        PS_CHECK(popsieve_gather_rerank(&tW, &tX, &tC, nullptr, k_max, nullptr, &t_rl, &t_ri, nullptr));
 
         void * d_W = nullptr; float * d_X = nullptr, * d_sc = nullptr, * d_ol = nullptr;
         int32_t * d_cids = nullptr, * d_oi = nullptr;
@@ -201,7 +201,7 @@ static int verify_parity(void) {
         HIP_CHECK(hipMalloc(&d_ol, (size_t)N * k_max * sizeof(float)));
         HIP_CHECK(hipMalloc(&d_oi, (size_t)N * k_max * sizeof(int32_t)));
 
-        VS_CHECK(vspark_hip_gather_rerank(d_W, VSPARK_DTYPE_Q8_0, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
+        PS_CHECK(popsieve_hip_gather_rerank(d_W, POPSIEVE_DTYPE_Q8_0, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
         HIP_CHECK(hipMemcpy(gpu_l.data(), d_ol, (size_t)N * k_max * sizeof(float), hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(gpu_i.data(), d_oi, (size_t)N * k_max * sizeof(int32_t), hipMemcpyDeviceToHost));
 
@@ -227,32 +227,32 @@ static int verify_parity(void) {
         for (size_t i = 0; i < W.size(); ++i) W[i] = rng_f32() * 0.25f;
         for (size_t i = 0; i < X.size(); ++i) X[i] = rng_f32() * 2.0f;
 
-        vspark_tensor tW = { W.data(), VSPARK_DTYPE_F32, V, K, 0 };
-        vspark_tensor tX = { X.data(), VSPARK_DTYPE_F32, N, K, 0 };
-        vspark_config cfg = vspark_default_config();
+        popsieve_tensor tW = { W.data(), POPSIEVE_DTYPE_F32, V, K, 0 };
+        popsieve_tensor tX = { X.data(), POPSIEVE_DTYPE_F32, N, K, 0 };
+        popsieve_config cfg = popsieve_default_config();
         cfg.weight_bits = 1;
-        vspark_index h_idx;
-        VS_CHECK(vspark_build_index(&tW, &cfg, &h_idx));
-        vspark_hip_index d_idx;
-        VS_CHECK(vspark_hip_upload_index(&h_idx, &d_idx));
+        popsieve_index h_idx;
+        PS_CHECK(popsieve_build_index(&tW, &cfg, &h_idx));
+        popsieve_hip_index d_idx;
+        PS_CHECK(popsieve_hip_upload_index(&h_idx, &d_idx));
 
-        vspark_shortlist_params p = vspark_default_shortlist_params();
+        popsieve_shortlist_params p = popsieve_default_shortlist_params();
         p.act_bits    = 4;
         p.clip_sigma  = 6.0f;
         p.r_per_wave  = 2;
-        p.energy_mode = VSPARK_ENERGY_FULL;
+        p.energy_mode = POPSIEVE_ENERGY_FULL;
         p.max_words   = 0;
 
         int32_t M = 2 * h_idx.n_waves;
         std::vector<int32_t> ref_ids((size_t)N * M), gpu_ids((size_t)N * M);
-        vspark_tensor t_ref = { ref_ids.data(), VSPARK_DTYPE_I32, N, M, 0 };
-        VS_CHECK(vspark_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
+        popsieve_tensor t_ref = { ref_ids.data(), POPSIEVE_DTYPE_I32, N, M, 0 };
+        PS_CHECK(popsieve_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
 
         float * d_X = nullptr; int32_t * d_cids = nullptr;
         HIP_CHECK(hipMalloc(&d_X, X.size() * sizeof(float)));
         HIP_CHECK(hipMemcpy(d_X, X.data(), X.size() * sizeof(float), hipMemcpyHostToDevice));
         HIP_CHECK(hipMalloc(&d_cids, (size_t)N * M * sizeof(int32_t)));
-        VS_CHECK(vspark_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
+        PS_CHECK(popsieve_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
         HIP_CHECK(hipMemcpy(gpu_ids.data(), d_cids, (size_t)N * M * sizeof(int32_t), hipMemcpyDeviceToHost));
         for (size_t i = 0; i < ref_ids.size(); ++i) {
             if (ref_ids[i] != gpu_ids[i]) {
@@ -261,8 +261,8 @@ static int verify_parity(void) {
             }
         }
         HIP_CHECK(hipFree(d_X)); HIP_CHECK(hipFree(d_cids));
-        vspark_hip_free_index(&d_idx);
-        vspark_free_index(&h_idx);
+        popsieve_hip_free_index(&d_idx);
+        popsieve_free_index(&h_idx);
     }
 
     printf("PASS: HIP GPU Stage-1 & Stage-2 100%% bit-exact parity vs C99 reference "
@@ -296,20 +296,20 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     for (int32_t w = 0; w < n_words; ++w) swo[w] = w;
     for (size_t i = 0; i < X.size(); ++i) X[i] = rng_f32() * 2.0f;
 
-    vspark_index h1 = {};
+    popsieve_index h1 = {};
     h1.V = V; h1.V_limit = V; h1.V_pad = V_pad; h1.K = K;
     h1.n_words = n_words; h1.n_waves = n_waves; h1.tile_rows = Rw;
     h1.weight_bits = 1; h1.sign_table = sign_t.data();
     h1.word_w_energy = we.data(); h1.static_word_order = swo.data();
 
-    vspark_index h2 = h1;
+    popsieve_index h2 = h1;
     h2.weight_bits = 2; h2.mag_table = mag_t.data();
 
-    vspark_hip_index d1, d2;
-    VS_CHECK(vspark_hip_upload_index(&h1, &d1));
-    VS_CHECK(vspark_hip_upload_index(&h2, &d2));
+    popsieve_hip_index d1, d2;
+    PS_CHECK(popsieve_hip_upload_index(&h1, &d1));
+    PS_CHECK(popsieve_hip_upload_index(&h2, &d2));
 
-    size_t q8_bytes = (size_t)V * vspark_row_bytes(VSPARK_DTYPE_Q8_0, K);
+    size_t q8_bytes = (size_t)V * popsieve_row_bytes(POPSIEVE_DTYPE_Q8_0, K);
     void    * d_W_q8 = nullptr;
     float   * d_X    = nullptr;
     int32_t * d_cids = nullptr;
@@ -335,7 +335,7 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     printf("| Config                  | S1 Bytes  | Stage 1 (us) | Stage 2 (us) | Total (us) | S1 Eff BW (GB/s) |\n");
     printf("| ----------------------- | --------: | -----------: | -----------: | ---------: | ---------------: |\n");
 
-    struct { const char * name; const vspark_hip_index * idx; int ab; float sig; int mw; } cfgs[] = {
+    struct { const char * name; const popsieve_hip_index * idx; int ab; float sig; int mw; } cfgs[] = {
         { "1b / 3b@3s / full",       &d1, 3, 3.0f, 0 },
         { "1b / 4b@6s / full",       &d1, 4, 6.0f, 0 },
         { "1b / 3b@3s / 50% dyn_x",  &d1, 3, 3.0f, n_words / 2 },
@@ -345,25 +345,25 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     };
 
     for (size_t ci = 0; ci < sizeof(cfgs)/sizeof(cfgs[0]); ++ci) {
-        vspark_shortlist_params p = vspark_default_shortlist_params();
+        popsieve_shortlist_params p = popsieve_default_shortlist_params();
         p.act_bits    = cfgs[ci].ab;
         p.clip_sigma  = cfgs[ci].sig;
         p.r_per_wave  = 2;
         p.max_words   = cfgs[ci].mw;
-        p.energy_mode = (cfgs[ci].mw > 0) ? VSPARK_ENERGY_DYNAMIC_X : VSPARK_ENERGY_FULL;
+        p.energy_mode = (cfgs[ci].mw > 0) ? POPSIEVE_ENERGY_DYNAMIC_X : POPSIEVE_ENERGY_FULL;
 
         for (int w = 0; w < 10; ++w) {
-            VS_CHECK(vspark_hip_shortlist(cfgs[ci].idx, d_X, N, &p, d_cids, nullptr));
-            VS_CHECK(vspark_hip_gather_rerank(d_W_q8, VSPARK_DTYPE_Q8_0, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
+            PS_CHECK(popsieve_hip_shortlist(cfgs[ci].idx, d_X, N, &p, d_cids, nullptr));
+            PS_CHECK(popsieve_hip_gather_rerank(d_W_q8, POPSIEVE_DTYPE_Q8_0, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
         }
         HIP_CHECK(hipDeviceSynchronize());
 
         double s1_sum = 0.0, s2_sum = 0.0;
         for (int it = 0; it < iters; ++it) {
             HIP_CHECK(hipEventRecord(ev0));
-            VS_CHECK(vspark_hip_shortlist(cfgs[ci].idx, d_X, N, &p, d_cids, nullptr));
+            PS_CHECK(popsieve_hip_shortlist(cfgs[ci].idx, d_X, N, &p, d_cids, nullptr));
             HIP_CHECK(hipEventRecord(ev1));
-            VS_CHECK(vspark_hip_gather_rerank(d_W_q8, VSPARK_DTYPE_Q8_0, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
+            PS_CHECK(popsieve_hip_gather_rerank(d_W_q8, POPSIEVE_DTYPE_Q8_0, V, K, d_X, d_cids, N, M, k_max, d_sc, d_ol, d_oi, nullptr));
             HIP_CHECK(hipEventRecord(ev2));
             HIP_CHECK(hipEventSynchronize(ev2));
             float ms1 = 0.0f, ms2 = 0.0f;
@@ -391,8 +391,8 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
     HIP_CHECK(hipFree(d_sc));
     HIP_CHECK(hipFree(d_ol));
     HIP_CHECK(hipFree(d_oi));
-    vspark_hip_free_index(&d1);
-    vspark_hip_free_index(&d2);
+    popsieve_hip_free_index(&d1);
+    popsieve_hip_free_index(&d2);
     return 0;
 }
 

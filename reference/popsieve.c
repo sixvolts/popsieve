@@ -1,5 +1,5 @@
-#include "vspark.h"
-#include "vspark_dequant.h"
+#include "popsieve.h"
+#include "popsieve_dequant.h"
 
 #include <float.h>
 #include <limits.h>
@@ -11,7 +11,7 @@
 #include <omp.h>
 #endif
 
-static inline uint32_t vspark_popcnt32(uint32_t x) {
+static inline uint32_t popsieve_popcnt32(uint32_t x) {
 #if defined(__GNUC__) || defined(__clang__)
     return (uint32_t)__builtin_popcount(x);
 #else
@@ -21,52 +21,52 @@ static inline uint32_t vspark_popcnt32(uint32_t x) {
 #endif
 }
 
-static inline int vspark_is_pow2(int32_t x) {
+static inline int popsieve_is_pow2(int32_t x) {
     return x > 0 && (x & (x - 1)) == 0;
 }
 
-static inline int vspark_is_weight_dtype(vspark_dtype dtype) {
-    return dtype >= VSPARK_DTYPE_F32 && dtype <= VSPARK_DTYPE_Q8_K;
+static inline int popsieve_is_weight_dtype(popsieve_dtype dtype) {
+    return dtype >= POPSIEVE_DTYPE_F32 && dtype <= POPSIEVE_DTYPE_Q8_K;
 }
 
-static inline int vspark_is_act_dtype(vspark_dtype dtype) {
-    return dtype == VSPARK_DTYPE_F32 || dtype == VSPARK_DTYPE_F16 || dtype == VSPARK_DTYPE_BF16;
+static inline int popsieve_is_act_dtype(popsieve_dtype dtype) {
+    return dtype == POPSIEVE_DTYPE_F32 || dtype == POPSIEVE_DTYPE_F16 || dtype == POPSIEVE_DTYPE_BF16;
 }
 
-static inline int vspark_valid_tensor_stride(const vspark_tensor * t) {
+static inline int popsieve_valid_tensor_stride(const popsieve_tensor * t) {
     if (!t || !t->data || t->rows <= 0 || t->cols <= 0) return 0;
-    size_t rb = vspark_row_bytes(t->dtype, t->cols);
+    size_t rb = popsieve_row_bytes(t->dtype, t->cols);
     if (rb == 0) return 0;
     if (t->row_stride_bytes != 0 && t->row_stride_bytes < rb) return 0;
     return 1;
 }
 
-static inline const uint8_t * vspark_row_ptr(const vspark_tensor * t, int32_t row) {
-    size_t stride = t->row_stride_bytes ? t->row_stride_bytes : vspark_row_bytes(t->dtype, t->cols);
+static inline const uint8_t * popsieve_row_ptr(const popsieve_tensor * t, int32_t row) {
+    size_t stride = t->row_stride_bytes ? t->row_stride_bytes : popsieve_row_bytes(t->dtype, t->cols);
     return (const uint8_t *)t->data + (size_t)row * stride;
 }
 
-static inline uint8_t * vspark_row_ptr_mut(vspark_tensor * t, int32_t row) {
-    size_t stride = t->row_stride_bytes ? t->row_stride_bytes : vspark_row_bytes(t->dtype, t->cols);
+static inline uint8_t * popsieve_row_ptr_mut(popsieve_tensor * t, int32_t row) {
+    size_t stride = t->row_stride_bytes ? t->row_stride_bytes : popsieve_row_bytes(t->dtype, t->cols);
     return (uint8_t *)t->data + (size_t)row * stride;
 }
 
-static inline float vspark_read_f32_unaligned(const uint8_t * p) {
+static inline float popsieve_read_f32_unaligned(const uint8_t * p) {
     float v;
     memcpy(&v, p, sizeof(v));
     return v;
 }
 
-static inline void vspark_write_f32_unaligned(uint8_t * p, float v) {
+static inline void popsieve_write_f32_unaligned(uint8_t * p, float v) {
     memcpy(p, &v, sizeof(v));
 }
 
-static inline void vspark_write_u16_le(uint8_t * p, uint16_t v) {
+static inline void popsieve_write_u16_le(uint8_t * p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)(v >> 8);
 }
 
-static inline float vspark_apply_epilog(float z, int32_t tok_id, const vspark_epilog * epilog) {
+static inline float popsieve_apply_epilog(float z, int32_t tok_id, const popsieve_epilog * epilog) {
     if (!epilog) return z;
     if (epilog->bias) {
         z += epilog->bias[tok_id];
@@ -80,7 +80,7 @@ static inline float vspark_apply_epilog(float z, int32_t tok_id, const vspark_ep
     return z;
 }
 
-static inline void vspark_topk_insert(float * scores, int32_t * ids, int32_t k, float score, int32_t id) {
+static inline void popsieve_topk_insert(float * scores, int32_t * ids, int32_t k, float score, int32_t id) {
     if (k <= 0 || isnan(score)) return;
     int32_t last = k - 1;
     if (score < scores[last]) return;
@@ -103,20 +103,20 @@ static inline void vspark_topk_insert(float * scores, int32_t * ids, int32_t k, 
 }
 
 /* Word sorting comparator for static / dynamic energy ranking */
-typedef struct vspark_word_score {
+typedef struct popsieve_word_score {
     int32_t word;
     float   energy;
-} vspark_word_score;
+} popsieve_word_score;
 
-static int vspark_cmp_word_score_desc(const void * a, const void * b) {
-    const vspark_word_score * wa = (const vspark_word_score *)a;
-    const vspark_word_score * wb = (const vspark_word_score *)b;
+static int popsieve_cmp_word_score_desc(const void * a, const void * b) {
+    const popsieve_word_score * wa = (const popsieve_word_score *)a;
+    const popsieve_word_score * wb = (const popsieve_word_score *)b;
     if (wa->energy > wb->energy) return -1;
     if (wa->energy < wb->energy) return  1;
     return (wa->word < wb->word) ? -1 : (wa->word > wb->word ? 1 : 0);
 }
 
-static int vspark_cmp_i32_asc(const void * a, const void * b) {
+static int popsieve_cmp_i32_asc(const void * a, const void * b) {
     int32_t ia = *(const int32_t *)a;
     int32_t ib = *(const int32_t *)b;
     return (ia < ib) ? -1 : (ia > ib ? 1 : 0);
@@ -124,8 +124,8 @@ static int vspark_cmp_i32_asc(const void * a, const void * b) {
 
 /* Public helper API */
 
-vspark_config vspark_default_config(void) {
-    vspark_config cfg;
+popsieve_config popsieve_default_config(void) {
+    popsieve_config cfg;
     cfg.weight_bits       = 1;
     cfg.tile_rows         = 256;
     cfg.v_limit           = 0;
@@ -133,83 +133,83 @@ vspark_config vspark_default_config(void) {
     return cfg;
 }
 
-vspark_shortlist_params vspark_default_shortlist_params(void) {
-    vspark_shortlist_params p;
+popsieve_shortlist_params popsieve_default_shortlist_params(void) {
+    popsieve_shortlist_params p;
     p.act_bits    = 3;
     p.r_per_wave  = 2;
     p.max_words   = 0;
-    p.energy_mode = VSPARK_ENERGY_DYNAMIC_X;
+    p.energy_mode = POPSIEVE_ENERGY_DYNAMIC_X;
     p.clip_sigma  = 3.0f;
     p.micro_batch = 8;
     return p;
 }
 
-size_t vspark_row_bytes(vspark_dtype dtype, int32_t cols) {
+size_t popsieve_row_bytes(popsieve_dtype dtype, int32_t cols) {
     if (cols <= 0) return 0;
-    int blk_elems = vspark_dtype_block_elems(dtype);
-    size_t blk_sz = vspark_dtype_block_bytes(dtype);
+    int blk_elems = popsieve_dtype_block_elems(dtype);
+    size_t blk_sz = popsieve_dtype_block_bytes(dtype);
     if (blk_elems <= 0 || blk_sz == 0) return 0;
     if (cols % blk_elems != 0) return 0;
     return (size_t)(cols / blk_elems) * blk_sz;
 }
 
-const char * vspark_dtype_name(vspark_dtype dtype) {
+const char * popsieve_dtype_name(popsieve_dtype dtype) {
     switch (dtype) {
-        case VSPARK_DTYPE_F32:  return "F32";
-        case VSPARK_DTYPE_F16:  return "F16";
-        case VSPARK_DTYPE_BF16: return "BF16";
-        case VSPARK_DTYPE_Q4_0: return "Q4_0";
-        case VSPARK_DTYPE_Q8_0: return "Q8_0";
-        case VSPARK_DTYPE_Q4_K: return "Q4_K";
-        case VSPARK_DTYPE_Q5_K: return "Q5_K";
-        case VSPARK_DTYPE_Q6_K: return "Q6_K";
-        case VSPARK_DTYPE_Q8_K: return "Q8_K";
-        case VSPARK_DTYPE_I32:  return "I32";
+        case POPSIEVE_DTYPE_F32:  return "F32";
+        case POPSIEVE_DTYPE_F16:  return "F16";
+        case POPSIEVE_DTYPE_BF16: return "BF16";
+        case POPSIEVE_DTYPE_Q4_0: return "Q4_0";
+        case POPSIEVE_DTYPE_Q8_0: return "Q8_0";
+        case POPSIEVE_DTYPE_Q4_K: return "Q4_K";
+        case POPSIEVE_DTYPE_Q5_K: return "Q5_K";
+        case POPSIEVE_DTYPE_Q6_K: return "Q6_K";
+        case POPSIEVE_DTYPE_Q8_K: return "Q8_K";
+        case POPSIEVE_DTYPE_I32:  return "I32";
         default:                return "UNKNOWN";
     }
 }
 
-const char * vspark_status_str(vspark_status status) {
+const char * popsieve_status_str(popsieve_status status) {
     switch (status) {
-        case VSPARK_OK:              return "OK";
-        case VSPARK_ERR_INVALID_ARG: return "INVALID_ARG";
-        case VSPARK_ERR_UNSUPPORTED: return "UNSUPPORTED";
-        case VSPARK_ERR_OOM:         return "OOM";
-        case VSPARK_ERR_SHAPE:       return "SHAPE";
+        case POPSIEVE_OK:              return "OK";
+        case POPSIEVE_ERR_INVALID_ARG: return "INVALID_ARG";
+        case POPSIEVE_ERR_UNSUPPORTED: return "UNSUPPORTED";
+        case POPSIEVE_ERR_OOM:         return "OOM";
+        case POPSIEVE_ERR_SHAPE:       return "SHAPE";
         default:                     return "UNKNOWN_ERROR";
     }
 }
 
 /* 1. Load-time index construction */
 
-vspark_status vspark_build_index(
-    const vspark_tensor * W,
-    const vspark_config * cfg_in,
-    vspark_index        * out_index) {
-    if (!W || !W->data || !out_index) return VSPARK_ERR_INVALID_ARG;
-    if (!vspark_is_weight_dtype(W->dtype)) return VSPARK_ERR_UNSUPPORTED;
-    if (!vspark_valid_tensor_stride(W)) return VSPARK_ERR_SHAPE;
+popsieve_status popsieve_build_index(
+    const popsieve_tensor * W,
+    const popsieve_config * cfg_in,
+    popsieve_index        * out_index) {
+    if (!W || !W->data || !out_index) return POPSIEVE_ERR_INVALID_ARG;
+    if (!popsieve_is_weight_dtype(W->dtype)) return POPSIEVE_ERR_UNSUPPORTED;
+    if (!popsieve_valid_tensor_stride(W)) return POPSIEVE_ERR_SHAPE;
 
-    vspark_config cfg = cfg_in ? *cfg_in : vspark_default_config();
+    popsieve_config cfg = cfg_in ? *cfg_in : popsieve_default_config();
     if (cfg.weight_bits == 0) cfg.weight_bits = 1;
     if (cfg.tile_rows   == 0) cfg.tile_rows   = 256;
     if (cfg.v_limit     == 0) cfg.v_limit     = W->rows;
-    if (!isfinite(cfg.two_bit_tau_ratio)) return VSPARK_ERR_INVALID_ARG;
+    if (!isfinite(cfg.two_bit_tau_ratio)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(cfg.two_bit_tau_ratio > 0.0f)) cfg.two_bit_tau_ratio = 1.2302f;
 
-    if (cfg.weight_bits != 1 && cfg.weight_bits != 2) return VSPARK_ERR_INVALID_ARG;
-    if (!vspark_is_pow2(cfg.tile_rows) || cfg.tile_rows < 32 || cfg.tile_rows > 1024) {
-        return VSPARK_ERR_INVALID_ARG;
+    if (cfg.weight_bits != 1 && cfg.weight_bits != 2) return POPSIEVE_ERR_INVALID_ARG;
+    if (!popsieve_is_pow2(cfg.tile_rows) || cfg.tile_rows < 32 || cfg.tile_rows > 1024) {
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (cfg.v_limit <= 0 || cfg.v_limit > W->rows) return VSPARK_ERR_INVALID_ARG;
+    if (cfg.v_limit <= 0 || cfg.v_limit > W->rows) return POPSIEVE_ERR_INVALID_ARG;
 
     const int32_t V  = W->rows;
     const int32_t K  = W->cols;
     const int32_t Rw = cfg.tile_rows;
-    if (V > INT32_MAX - (Rw - 1) || K > INT32_MAX - 31) return VSPARK_ERR_SHAPE;
+    if (V > INT32_MAX - (Rw - 1) || K > INT32_MAX - 31) return POPSIEVE_ERR_SHAPE;
 
     const int32_t n_waves = (V + Rw - 1) / Rw;
-    if ((int64_t)n_waves * (int64_t)Rw > INT32_MAX) return VSPARK_ERR_SHAPE;
+    if ((int64_t)n_waves * (int64_t)Rw > INT32_MAX) return POPSIEVE_ERR_SHAPE;
     const int32_t V_pad   = n_waves * Rw;
     const int32_t n_words = (K + 31) / 32;
 
@@ -217,14 +217,14 @@ vspark_status vspark_build_index(
 
     size_t table_elems = (size_t)(n_words + 1) * (size_t)V_pad;
     uint32_t * sign_table = (uint32_t *)calloc(table_elems, sizeof(uint32_t));
-    if (!sign_table) return VSPARK_ERR_OOM;
+    if (!sign_table) return POPSIEVE_ERR_OOM;
 
     uint32_t * mag_table = NULL;
     if (cfg.weight_bits == 2) {
         mag_table = (uint32_t *)calloc(table_elems, sizeof(uint32_t));
         if (!mag_table) {
             free(sign_table);
-            return VSPARK_ERR_OOM;
+            return POPSIEVE_ERR_OOM;
         }
     }
 
@@ -237,7 +237,7 @@ vspark_status vspark_build_index(
         free(word_w_energy);
         free(static_word_order);
         free(global_word_e);
-        return VSPARK_ERR_OOM;
+        return POPSIEVE_ERR_OOM;
     }
 
     double sum_row_l1    = 0.0;
@@ -264,8 +264,8 @@ vspark_status vspark_build_index(
 #pragma omp for schedule(static)
 #endif
             for (int32_t orig_row = 0; orig_row < V; ++orig_row) {
-                const uint8_t * src = vspark_row_ptr(W, orig_row);
-                vspark_dequant_row(src, W->dtype, K, row_f32);
+                const uint8_t * src = popsieve_row_ptr(W, orig_row);
+                popsieve_dequant_row(src, W->dtype, K, row_f32);
 
                 int32_t local = orig_row / n_waves;
                 int32_t wave  = orig_row % n_waves;
@@ -304,7 +304,7 @@ vspark_status vspark_build_index(
 
                 if (cfg.weight_bits == 1) {
                     float alpha_v = (float)mean_abs;
-                    sign_table[(size_t)n_words * (size_t)V_pad + slot] = vspark_f32_to_u32(alpha_v);
+                    sign_table[(size_t)n_words * (size_t)V_pad + slot] = popsieve_f32_to_u32(alpha_v);
                 } else {
                     float    tau_v  = cfg.two_bit_tau_ratio * (float)mean_abs;
                     uint32_t hi_cnt = 0u;
@@ -323,7 +323,7 @@ vspark_status vspark_build_index(
                         mag_table[(size_t)w * (size_t)V_pad + slot] = h_word;
                     }
                     float beta_v = (float)(row_abs_sum / (double)((int64_t)K + 2 * (int64_t)hi_cnt));
-                    sign_table[(size_t)n_words * (size_t)V_pad + slot] = vspark_f32_to_u32(beta_v);
+                    sign_table[(size_t)n_words * (size_t)V_pad + slot] = popsieve_f32_to_u32(beta_v);
                     mag_table [(size_t)n_words * (size_t)V_pad + slot] = hi_cnt;
                 }
             }
@@ -347,7 +347,7 @@ vspark_status vspark_build_index(
         free(word_w_energy);
         free(static_word_order);
         free(global_word_e);
-        return VSPARK_ERR_OOM;
+        return POPSIEVE_ERR_OOM;
     }
 
     /* Normalize word energies & compute descending static order */
@@ -355,14 +355,14 @@ vspark_status vspark_build_index(
     for (int32_t w = 0; w < n_words; ++w) total_we += global_word_e[w];
     double avg_we = (total_we > 0.0 && isfinite(total_we)) ? (total_we / (double)n_words) : 1.0;
 
-    vspark_word_score * ws = (vspark_word_score *)malloc((size_t)n_words * sizeof(vspark_word_score));
+    popsieve_word_score * ws = (popsieve_word_score *)malloc((size_t)n_words * sizeof(popsieve_word_score));
     if (!ws) {
         free(sign_table);
         free(mag_table);
         free(word_w_energy);
         free(static_word_order);
         free(global_word_e);
-        return VSPARK_ERR_OOM;
+        return POPSIEVE_ERR_OOM;
     }
     for (int32_t w = 0; w < n_words; ++w) {
         float norm_e = (total_we > 0.0 && isfinite(total_we)) ? (float)(global_word_e[w] / avg_we) : 1.0f;
@@ -370,7 +370,7 @@ vspark_status vspark_build_index(
         ws[w].word       = w;
         ws[w].energy     = norm_e;
     }
-    qsort(ws, (size_t)n_words, sizeof(vspark_word_score), vspark_cmp_word_score_desc);
+    qsort(ws, (size_t)n_words, sizeof(popsieve_word_score), popsieve_cmp_word_score_desc);
     for (int32_t i = 0; i < n_words; ++i) {
         static_word_order[i] = ws[i].word;
     }
@@ -409,10 +409,10 @@ vspark_status vspark_build_index(
     out_index->row_norm_cv       = row_norm_cv;
     out_index->weight_kurtosis   = kurtosis;
 
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
-void vspark_free_index(vspark_index * index) {
+void popsieve_free_index(popsieve_index * index) {
     if (!index) return;
     free(index->sign_table);
     free(index->mag_table);
@@ -421,13 +421,13 @@ void vspark_free_index(vspark_index * index) {
     memset(index, 0, sizeof(*index));
 }
 
-vspark_status vspark_permute_bias(
-    const vspark_index * index,
+popsieve_status popsieve_permute_bias(
+    const popsieve_index * index,
     const float        * bias,
     float              * out_bias_perm) {
-    if (!index || !index->sign_table || !bias || !out_bias_perm) return VSPARK_ERR_INVALID_ARG;
+    if (!index || !index->sign_table || !bias || !out_bias_perm) return POPSIEVE_ERR_INVALID_ARG;
     if (index->V <= 0 || index->V_pad <= 0 || index->n_waves <= 0 || index->tile_rows <= 0) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
     for (int32_t s = 0; s < index->V_pad; ++s) {
         out_bias_perm[s] = 0.0f;
@@ -438,13 +438,13 @@ vspark_status vspark_permute_bias(
         int32_t slot  = wave * index->tile_rows + local;
         out_bias_perm[slot] = bias[orig_row];
     }
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
 /* Helper: quantize one activation row x[0..K-1] into b pre-inverted bitplanes.
  * Computed in double precision for RMS/energy normalization to avoid overflow/NaN on large/non-finite inputs.
  */
-static void vspark_quantize_act_row(
+static void popsieve_quantize_act_row(
     const float * x,
     int32_t       K,
     int32_t       n_words,
@@ -551,14 +551,14 @@ static void vspark_quantize_act_row(
 }
 
 /* Helper: select active words for a micro-batch [n0, n0 + n_chunk) */
-static int32_t vspark_select_active_words(
-    const vspark_index            * index,
-    const vspark_shortlist_params * params,
+static int32_t popsieve_select_active_words(
+    const popsieve_index            * index,
+    const popsieve_shortlist_params * params,
     const float                   * chunk_word_e, /* [n_chunk * n_words] */
     int32_t                         n_chunk,
     int32_t                       * out_active_words) {
     const int32_t n_words = index->n_words;
-    if (params->energy_mode == VSPARK_ENERGY_FULL ||
+    if (params->energy_mode == POPSIEVE_ENERGY_FULL ||
         params->max_words <= 0 ||
         params->max_words >= n_words) {
         for (int32_t w = 0; w < n_words; ++w) out_active_words[w] = w;
@@ -566,13 +566,13 @@ static int32_t vspark_select_active_words(
     }
 
     const int32_t n_active = params->max_words;
-    if (params->energy_mode == VSPARK_ENERGY_STATIC_W) {
+    if (params->energy_mode == POPSIEVE_ENERGY_STATIC_W) {
         memcpy(out_active_words, index->static_word_order, (size_t)n_active * sizeof(int32_t));
-        qsort(out_active_words, (size_t)n_active, sizeof(int32_t), vspark_cmp_i32_asc);
+        qsort(out_active_words, (size_t)n_active, sizeof(int32_t), popsieve_cmp_i32_asc);
         return n_active;
     }
 
-    vspark_word_score * ws = (vspark_word_score *)malloc((size_t)n_words * sizeof(vspark_word_score));
+    popsieve_word_score * ws = (popsieve_word_score *)malloc((size_t)n_words * sizeof(popsieve_word_score));
     if (!ws) {
         for (int32_t w = 0; w < n_words; ++w) out_active_words[w] = w;
         return n_words;
@@ -582,24 +582,24 @@ static int32_t vspark_select_active_words(
         for (int32_t c = 0; c < n_chunk; ++c) {
             e += chunk_word_e[(size_t)c * (size_t)n_words + (size_t)w];
         }
-        if (params->energy_mode == VSPARK_ENERGY_HYBRID) {
+        if (params->energy_mode == POPSIEVE_ENERGY_HYBRID) {
             e *= index->word_w_energy[w];
         }
         ws[w].word   = w;
         ws[w].energy = e;
     }
-    qsort(ws, (size_t)n_words, sizeof(vspark_word_score), vspark_cmp_word_score_desc);
+    qsort(ws, (size_t)n_words, sizeof(popsieve_word_score), popsieve_cmp_word_score_desc);
     for (int32_t i = 0; i < n_active; ++i) {
         out_active_words[i] = ws[i].word;
     }
     free(ws);
-    qsort(out_active_words, (size_t)n_active, sizeof(int32_t), vspark_cmp_i32_asc);
+    qsort(out_active_words, (size_t)n_active, sizeof(int32_t), popsieve_cmp_i32_asc);
     return n_active;
 }
 
 /* Core scoring kernel for one slot across active words */
-static inline float vspark_score_slot(
-    const vspark_index * index,
+static inline float popsieve_score_slot(
+    const popsieve_index * index,
     size_t               slot,
     const uint32_t     * x_inv,       /* [act_bits * n_words] */
     float                delta_x,
@@ -614,7 +614,7 @@ static inline float vspark_score_slot(
     const int32_t    last_w     = n_words - 1;
     const int32_t    center_mul = (1 << act_bits) - 1;
 
-    float scale = vspark_u32_to_f32(sign_table[(size_t)n_words * V_pad + slot]);
+    float scale = popsieve_u32_to_f32(sign_table[(size_t)n_words * V_pad + slot]);
     if (delta_x == 0.0f || scale == 0.0f) return 0.0f;
 
     if (index->weight_bits == 1) {
@@ -625,7 +625,7 @@ static inline float vspark_score_slot(
             uint32_t mask = (w == last_w) ? last_word_mask : 0xFFFFFFFFu;
             for (int32_t p = 0; p < act_bits; ++p) {
                 uint32_t xw = x_inv[(size_t)p * (size_t)n_words + (size_t)w];
-                p_sum[p] += (int32_t)vspark_popcnt32((sw ^ xw) & mask);
+                p_sum[p] += (int32_t)popsieve_popcnt32((sw ^ xw) & mask);
             }
         }
         int32_t weighted = 0;
@@ -644,11 +644,11 @@ static inline float vspark_score_slot(
             uint32_t hw   = mag_table [(size_t)w * V_pad + slot];
             uint32_t mask = (w == last_w) ? last_word_mask : 0xFFFFFFFFu;
             hw &= mask;
-            active_hi += (int32_t)vspark_popcnt32(hw);
+            active_hi += (int32_t)popsieve_popcnt32(hw);
             for (int32_t p = 0; p < act_bits; ++p) {
                 uint32_t xw = x_inv[(size_t)p * (size_t)n_words + (size_t)w];
                 uint32_t a  = (sw ^ xw) & mask;
-                p_sum[p] += (int32_t)vspark_popcnt32(a) + 2 * (int32_t)vspark_popcnt32(a & hw);
+                p_sum[p] += (int32_t)popsieve_popcnt32(a) + 2 * (int32_t)popsieve_popcnt32(a & hw);
             }
         }
         int32_t weighted = 0;
@@ -660,53 +660,53 @@ static inline float vspark_score_slot(
     }
 }
 
-static vspark_status vspark_normalize_params(
-    const vspark_index            * index,
-    const vspark_shortlist_params * params_in,
-    vspark_shortlist_params       * out) {
-    vspark_shortlist_params p = params_in ? *params_in : vspark_default_shortlist_params();
+static popsieve_status popsieve_normalize_params(
+    const popsieve_index            * index,
+    const popsieve_shortlist_params * params_in,
+    popsieve_shortlist_params       * out) {
+    popsieve_shortlist_params p = params_in ? *params_in : popsieve_default_shortlist_params();
     if (p.act_bits    == 0) p.act_bits    = 3;
     if (p.r_per_wave  == 0) p.r_per_wave  = 2;
     if (p.micro_batch <= 0) p.micro_batch = 8;
-    if (!isfinite(p.clip_sigma)) return VSPARK_ERR_INVALID_ARG;
+    if (!isfinite(p.clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(p.clip_sigma > 0.0f)) p.clip_sigma = 3.0f;
 
-    if (p.act_bits < 1 || p.act_bits > 4) return VSPARK_ERR_INVALID_ARG;
+    if (p.act_bits < 1 || p.act_bits > 4) return POPSIEVE_ERR_INVALID_ARG;
     if (p.r_per_wave < 1 || p.r_per_wave > 16 || p.r_per_wave > index->tile_rows) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (p.max_words < 0) return VSPARK_ERR_INVALID_ARG;
-    if (p.energy_mode < VSPARK_ENERGY_FULL || p.energy_mode > VSPARK_ENERGY_HYBRID) {
-        return VSPARK_ERR_INVALID_ARG;
+    if (p.max_words < 0) return POPSIEVE_ERR_INVALID_ARG;
+    if (p.energy_mode < POPSIEVE_ENERGY_FULL || p.energy_mode > POPSIEVE_ENERGY_HYBRID) {
+        return POPSIEVE_ERR_INVALID_ARG;
     }
     *out = p;
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
 /* 2. Stage 1: Bit-sliced shortlist */
 
-vspark_status vspark_shortlist(
-    const vspark_index            * index,
-    const vspark_tensor           * X,
-    const vspark_shortlist_params * params_in,
-    vspark_tensor                 * out_ids,
+popsieve_status popsieve_shortlist(
+    const popsieve_index            * index,
+    const popsieve_tensor           * X,
+    const popsieve_shortlist_params * params_in,
+    popsieve_tensor                 * out_ids,
     void                          * stream) {
     (void)stream;
     if (!index || !index->sign_table || !X || !X->data || !out_ids || !out_ids->data) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (!vspark_is_act_dtype(X->dtype) || out_ids->dtype != VSPARK_DTYPE_I32) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (!popsieve_is_act_dtype(X->dtype) || out_ids->dtype != POPSIEVE_DTYPE_I32) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
-    if (!vspark_valid_tensor_stride(X) || !vspark_valid_tensor_stride(out_ids)) {
-        return VSPARK_ERR_SHAPE;
+    if (!popsieve_valid_tensor_stride(X) || !popsieve_valid_tensor_stride(out_ids)) {
+        return POPSIEVE_ERR_SHAPE;
     }
 
-    vspark_shortlist_params params;
-    vspark_status st = vspark_normalize_params(index, params_in, &params);
-    if (st != VSPARK_OK) return st;
+    popsieve_shortlist_params params;
+    popsieve_status st = popsieve_normalize_params(index, params_in, &params);
+    if (st != POPSIEVE_OK) return st;
 
-    if (X->cols != index->K) return VSPARK_ERR_SHAPE;
+    if (X->cols != index->K) return POPSIEVE_ERR_SHAPE;
 
     const int32_t N       = X->rows;
     const int32_t K       = index->K;
@@ -714,10 +714,10 @@ vspark_status vspark_shortlist(
     const int32_t n_waves = index->n_waves;
     const int32_t Rw      = index->tile_rows;
     const int32_t r       = params.r_per_wave;
-    if ((int64_t)r * (int64_t)n_waves > INT32_MAX) return VSPARK_ERR_SHAPE;
+    if ((int64_t)r * (int64_t)n_waves > INT32_MAX) return POPSIEVE_ERR_SHAPE;
     const int32_t M       = r * n_waves;
 
-    if (out_ids->rows != N || out_ids->cols != M) return VSPARK_ERR_SHAPE;
+    if (out_ids->rows != N || out_ids->cols != M) return POPSIEVE_ERR_SHAPE;
 
     const int32_t  tail_bits      = K % 32;
     const uint32_t last_word_mask = (tail_bits == 0) ? 0xFFFFFFFFu : ((1u << (uint32_t)tail_bits) - 1u);
@@ -731,7 +731,7 @@ vspark_status vspark_shortlist(
 
     if (!x_buf || !chunk_x_inv || !chunk_deltas || !chunk_we || !active_words) {
         free(x_buf); free(chunk_x_inv); free(chunk_deltas); free(chunk_we); free(active_words);
-        return VSPARK_ERR_OOM;
+        return POPSIEVE_ERR_OOM;
     }
 
     for (int32_t n0 = 0; n0 < N; n0 += chunk_cap) {
@@ -739,15 +739,15 @@ vspark_status vspark_shortlist(
         if (n_chunk > chunk_cap) n_chunk = chunk_cap;
 
         for (int32_t c = 0; c < n_chunk; ++c) {
-            vspark_dequant_row(vspark_row_ptr(X, n0 + c), X->dtype, K, x_buf);
-            vspark_quantize_act_row(
+            popsieve_dequant_row(popsieve_row_ptr(X, n0 + c), X->dtype, K, x_buf);
+            popsieve_quantize_act_row(
                 x_buf, K, n_words, params.act_bits, params.clip_sigma,
                 chunk_x_inv + (size_t)c * (size_t)params.act_bits * (size_t)n_words,
                 &chunk_deltas[c],
                 chunk_we + (size_t)c * (size_t)n_words);
         }
 
-        int32_t n_active = vspark_select_active_words(index, &params, chunk_we, n_chunk, active_words);
+        int32_t n_active = popsieve_select_active_words(index, &params, chunk_we, n_chunk, active_words);
         int32_t k_eff = n_active * 32;
         if (tail_bits != 0) {
             for (int32_t ai = 0; ai < n_active; ++ai) {
@@ -777,13 +777,13 @@ vspark_status vspark_shortlist(
                     int32_t orig_row = local * n_waves + wave;
                     if (orig_row >= index->V_limit) continue;
                     size_t slot = (size_t)wave * (size_t)Rw + (size_t)local;
-                    float score = vspark_score_slot(
+                    float score = popsieve_score_slot(
                         index, slot, x_inv, delta_x, params.act_bits,
                         active_words, n_active, k_eff, last_word_mask);
-                    vspark_topk_insert(best_s, best_id, r, score, orig_row);
+                    popsieve_topk_insert(best_s, best_id, r, score, orig_row);
                 }
 
-                uint8_t * out_row = vspark_row_ptr_mut(out_ids, n0 + c);
+                uint8_t * out_row = popsieve_row_ptr_mut(out_ids, n0 + c);
                 for (int32_t i = 0; i < r; ++i) {
                     int32_t id = best_id[i];
                     memcpy(out_row + (size_t)(wave * r + i) * sizeof(int32_t), &id, sizeof(id));
@@ -797,36 +797,36 @@ vspark_status vspark_shortlist(
     free(chunk_deltas);
     free(chunk_we);
     free(active_words);
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
 /* 2b. Calibrated approximate base logits (all words active, wave-interleaved order) */
 
-vspark_status vspark_base_approx(
-    const vspark_index  * index,
-    const vspark_tensor * X,
+popsieve_status popsieve_base_approx(
+    const popsieve_index  * index,
+    const popsieve_tensor * X,
     int32_t               act_bits,
     float                 clip_sigma,
-    vspark_tensor       * out_base,
+    popsieve_tensor       * out_base,
     void                * stream) {
     (void)stream;
     if (!index || !index->sign_table || !X || !X->data || !out_base || !out_base->data) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (!vspark_is_act_dtype(X->dtype)) return VSPARK_ERR_UNSUPPORTED;
-    if (out_base->dtype != VSPARK_DTYPE_F16 && out_base->dtype != VSPARK_DTYPE_F32) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (!popsieve_is_act_dtype(X->dtype)) return POPSIEVE_ERR_UNSUPPORTED;
+    if (out_base->dtype != POPSIEVE_DTYPE_F16 && out_base->dtype != POPSIEVE_DTYPE_F32) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
-    if (!vspark_valid_tensor_stride(X) || !vspark_valid_tensor_stride(out_base)) {
-        return VSPARK_ERR_SHAPE;
+    if (!popsieve_valid_tensor_stride(X) || !popsieve_valid_tensor_stride(out_base)) {
+        return POPSIEVE_ERR_SHAPE;
     }
 
     if (act_bits == 0) act_bits = 3;
-    if (!isfinite(clip_sigma)) return VSPARK_ERR_INVALID_ARG;
+    if (!isfinite(clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(clip_sigma > 0.0f)) clip_sigma = 3.0f;
-    if (act_bits < 1 || act_bits > 4) return VSPARK_ERR_INVALID_ARG;
-    if (X->cols != index->K) return VSPARK_ERR_SHAPE;
-    if (out_base->rows != X->rows || out_base->cols != index->V_pad) return VSPARK_ERR_SHAPE;
+    if (act_bits < 1 || act_bits > 4) return POPSIEVE_ERR_INVALID_ARG;
+    if (X->cols != index->K) return POPSIEVE_ERR_SHAPE;
+    if (out_base->rows != X->rows || out_base->cols != index->V_pad) return POPSIEVE_ERR_SHAPE;
 
     const int32_t  N              = X->rows;
     const int32_t  K              = index->K;
@@ -840,16 +840,16 @@ vspark_status vspark_base_approx(
     int32_t  * active_words = (int32_t *)malloc((size_t)n_words * sizeof(int32_t));
     if (!x_buf || !x_inv || !active_words) {
         free(x_buf); free(x_inv); free(active_words);
-        return VSPARK_ERR_OOM;
+        return POPSIEVE_ERR_OOM;
     }
     for (int32_t w = 0; w < n_words; ++w) active_words[w] = w;
 
     for (int32_t n = 0; n < N; ++n) {
         float delta_x = 0.0f;
-        vspark_dequant_row(vspark_row_ptr(X, n), X->dtype, K, x_buf);
-        vspark_quantize_act_row(x_buf, K, n_words, act_bits, clip_sigma, x_inv, &delta_x, NULL);
+        popsieve_dequant_row(popsieve_row_ptr(X, n), X->dtype, K, x_buf);
+        popsieve_quantize_act_row(x_buf, K, n_words, act_bits, clip_sigma, x_inv, &delta_x, NULL);
 
-        uint8_t * dst_row = vspark_row_ptr_mut(out_base, n);
+        uint8_t * dst_row = popsieve_row_ptr_mut(out_base, n);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -860,14 +860,14 @@ vspark_status vspark_base_approx(
             int32_t orig_row = local * index->n_waves + wave;
             float   z        = 0.0f;
             if (orig_row < index->V_limit) {
-                z = vspark_score_slot(
+                z = popsieve_score_slot(
                     index, (size_t)slot, x_inv, delta_x, act_bits,
                     active_words, n_words, K, last_word_mask);
             }
-            if (out_base->dtype == VSPARK_DTYPE_F32) {
-                vspark_write_f32_unaligned(dst_row + (size_t)slot * sizeof(float), z);
+            if (out_base->dtype == POPSIEVE_DTYPE_F32) {
+                popsieve_write_f32_unaligned(dst_row + (size_t)slot * sizeof(float), z);
             } else {
-                vspark_write_u16_le(dst_row + (size_t)slot * sizeof(uint16_t), vspark_fp32_to_fp16(z));
+                popsieve_write_u16_le(dst_row + (size_t)slot * sizeof(uint16_t), popsieve_fp32_to_fp16(z));
             }
         }
     }
@@ -875,39 +875,39 @@ vspark_status vspark_base_approx(
     free(x_buf);
     free(x_inv);
     free(active_words);
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
 /* 4. Joint additive head shortlist */
 
-vspark_status vspark_joint_shortlist(
-    const vspark_tensor           * approx_base,
-    const vspark_index            * delta_index,
-    const vspark_tensor           * H,
+popsieve_status popsieve_joint_shortlist(
+    const popsieve_tensor           * approx_base,
+    const popsieve_index            * delta_index,
+    const popsieve_tensor           * H,
     const float                   * bias_perm,
-    const vspark_shortlist_params * params_in,
-    vspark_tensor                 * out_ids,
+    const popsieve_shortlist_params * params_in,
+    popsieve_tensor                 * out_ids,
     void                          * stream) {
     (void)stream;
     if (!approx_base || !approx_base->data || !delta_index || !delta_index->sign_table ||
         !H || !H->data || !out_ids || !out_ids->data) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (approx_base->dtype != VSPARK_DTYPE_F16 && approx_base->dtype != VSPARK_DTYPE_F32) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (approx_base->dtype != POPSIEVE_DTYPE_F16 && approx_base->dtype != POPSIEVE_DTYPE_F32) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
-    if (!vspark_is_act_dtype(H->dtype) || out_ids->dtype != VSPARK_DTYPE_I32) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (!popsieve_is_act_dtype(H->dtype) || out_ids->dtype != POPSIEVE_DTYPE_I32) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
-    if (!vspark_valid_tensor_stride(approx_base) ||
-        !vspark_valid_tensor_stride(H) ||
-        !vspark_valid_tensor_stride(out_ids)) {
-        return VSPARK_ERR_SHAPE;
+    if (!popsieve_valid_tensor_stride(approx_base) ||
+        !popsieve_valid_tensor_stride(H) ||
+        !popsieve_valid_tensor_stride(out_ids)) {
+        return POPSIEVE_ERR_SHAPE;
     }
 
-    vspark_shortlist_params params;
-    vspark_status st = vspark_normalize_params(delta_index, params_in, &params);
-    if (st != VSPARK_OK) return st;
+    popsieve_shortlist_params params;
+    popsieve_status st = popsieve_normalize_params(delta_index, params_in, &params);
+    if (st != POPSIEVE_OK) return st;
 
     const int32_t N       = H->rows;
     const int32_t R       = delta_index->K;
@@ -915,12 +915,12 @@ vspark_status vspark_joint_shortlist(
     const int32_t n_waves = delta_index->n_waves;
     const int32_t Rw      = delta_index->tile_rows;
     const int32_t r       = params.r_per_wave;
-    if ((int64_t)r * (int64_t)n_waves > INT32_MAX) return VSPARK_ERR_SHAPE;
+    if ((int64_t)r * (int64_t)n_waves > INT32_MAX) return POPSIEVE_ERR_SHAPE;
     const int32_t M       = r * n_waves;
 
-    if (H->cols != R) return VSPARK_ERR_SHAPE;
-    if (approx_base->rows != N || approx_base->cols != delta_index->V_pad) return VSPARK_ERR_SHAPE;
-    if (out_ids->rows != N || out_ids->cols != M) return VSPARK_ERR_SHAPE;
+    if (H->cols != R) return POPSIEVE_ERR_SHAPE;
+    if (approx_base->rows != N || approx_base->cols != delta_index->V_pad) return POPSIEVE_ERR_SHAPE;
+    if (out_ids->rows != N || out_ids->cols != M) return POPSIEVE_ERR_SHAPE;
 
     const int32_t  tail_bits      = R % 32;
     const uint32_t last_word_mask = (tail_bits == 0) ? 0xFFFFFFFFu : ((1u << (uint32_t)tail_bits) - 1u);
@@ -934,7 +934,7 @@ vspark_status vspark_joint_shortlist(
 
     if (!h_buf || !chunk_h_inv || !chunk_deltas || !chunk_we || !active_words) {
         free(h_buf); free(chunk_h_inv); free(chunk_deltas); free(chunk_we); free(active_words);
-        return VSPARK_ERR_OOM;
+        return POPSIEVE_ERR_OOM;
     }
 
     for (int32_t n0 = 0; n0 < N; n0 += chunk_cap) {
@@ -942,15 +942,15 @@ vspark_status vspark_joint_shortlist(
         if (n_chunk > chunk_cap) n_chunk = chunk_cap;
 
         for (int32_t c = 0; c < n_chunk; ++c) {
-            vspark_dequant_row(vspark_row_ptr(H, n0 + c), H->dtype, R, h_buf);
-            vspark_quantize_act_row(
+            popsieve_dequant_row(popsieve_row_ptr(H, n0 + c), H->dtype, R, h_buf);
+            popsieve_quantize_act_row(
                 h_buf, R, n_words, params.act_bits, params.clip_sigma,
                 chunk_h_inv + (size_t)c * (size_t)params.act_bits * (size_t)n_words,
                 &chunk_deltas[c],
                 chunk_we + (size_t)c * (size_t)n_words);
         }
 
-        int32_t n_active = vspark_select_active_words(delta_index, &params, chunk_we, n_chunk, active_words);
+        int32_t n_active = popsieve_select_active_words(delta_index, &params, chunk_we, n_chunk, active_words);
         int32_t k_eff = n_active * 32;
         if (tail_bits != 0) {
             for (int32_t ai = 0; ai < n_active; ++ai) {
@@ -975,26 +975,26 @@ vspark_status vspark_joint_shortlist(
 
                 const uint32_t * h_inv    = chunk_h_inv + (size_t)c * (size_t)params.act_bits * (size_t)n_words;
                 const float      delta_h  = chunk_deltas[c];
-                const uint8_t  * base_row = vspark_row_ptr(approx_base, n0 + c);
+                const uint8_t  * base_row = popsieve_row_ptr(approx_base, n0 + c);
 
                 for (int32_t local = 0; local < Rw; ++local) {
                     int32_t orig_row = local * n_waves + wave;
                     if (orig_row >= delta_index->V_limit) continue;
                     size_t slot = (size_t)wave * (size_t)Rw + (size_t)local;
 
-                    float base_z = (approx_base->dtype == VSPARK_DTYPE_F32)
-                                   ? vspark_read_f32_unaligned(base_row + slot * sizeof(float))
-                                   : vspark_fp16_to_fp32(vspark_read_u16_le(base_row + slot * sizeof(uint16_t)));
+                    float base_z = (approx_base->dtype == POPSIEVE_DTYPE_F32)
+                                   ? popsieve_read_f32_unaligned(base_row + slot * sizeof(float))
+                                   : popsieve_fp16_to_fp32(popsieve_read_u16_le(base_row + slot * sizeof(uint16_t)));
 
-                    float delta_z = vspark_score_slot(
+                    float delta_z = popsieve_score_slot(
                         delta_index, slot, h_inv, delta_h, params.act_bits,
                         active_words, n_active, k_eff, last_word_mask);
 
                     float total_z = base_z + delta_z + (bias_perm ? bias_perm[slot] : 0.0f);
-                    vspark_topk_insert(best_s, best_id, r, total_z, orig_row);
+                    popsieve_topk_insert(best_s, best_id, r, total_z, orig_row);
                 }
 
-                uint8_t * out_row = vspark_row_ptr_mut(out_ids, n0 + c);
+                uint8_t * out_row = popsieve_row_ptr_mut(out_ids, n0 + c);
                 for (int32_t i = 0; i < r; ++i) {
                     int32_t id = best_id[i];
                     memcpy(out_row + (size_t)(wave * r + i) * sizeof(int32_t), &id, sizeof(id));
@@ -1008,50 +1008,50 @@ vspark_status vspark_joint_shortlist(
     free(chunk_deltas);
     free(chunk_we);
     free(active_words);
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
 /* 3. Stage 2: Exact gather-GEMV rerank + per-row top-k */
 
-vspark_status vspark_gather_rerank(
-    const vspark_tensor * W,
-    const vspark_tensor * X,
-    const vspark_tensor * cand_ids,
+popsieve_status popsieve_gather_rerank(
+    const popsieve_tensor * W,
+    const popsieve_tensor * X,
+    const popsieve_tensor * cand_ids,
     const int32_t       * row_k,
     int32_t               k_max,
-    const vspark_epilog * epilog,
-    vspark_tensor       * out_logits,
-    vspark_tensor       * out_ids,
+    const popsieve_epilog * epilog,
+    popsieve_tensor       * out_logits,
+    popsieve_tensor       * out_ids,
     void                * stream) {
     (void)stream;
     if (!W || !W->data || !X || !X->data || !cand_ids || !cand_ids->data ||
         !out_logits || !out_logits->data || !out_ids || !out_ids->data) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (!vspark_is_weight_dtype(W->dtype) || !vspark_is_act_dtype(X->dtype) ||
-        cand_ids->dtype != VSPARK_DTYPE_I32 ||
-        out_logits->dtype != VSPARK_DTYPE_F32 || out_ids->dtype != VSPARK_DTYPE_I32) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (!popsieve_is_weight_dtype(W->dtype) || !popsieve_is_act_dtype(X->dtype) ||
+        cand_ids->dtype != POPSIEVE_DTYPE_I32 ||
+        out_logits->dtype != POPSIEVE_DTYPE_F32 || out_ids->dtype != POPSIEVE_DTYPE_I32) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
-    if (!vspark_valid_tensor_stride(W) || !vspark_valid_tensor_stride(X) ||
-        !vspark_valid_tensor_stride(cand_ids) ||
-        !vspark_valid_tensor_stride(out_logits) || !vspark_valid_tensor_stride(out_ids)) {
-        return VSPARK_ERR_SHAPE;
+    if (!popsieve_valid_tensor_stride(W) || !popsieve_valid_tensor_stride(X) ||
+        !popsieve_valid_tensor_stride(cand_ids) ||
+        !popsieve_valid_tensor_stride(out_logits) || !popsieve_valid_tensor_stride(out_ids)) {
+        return POPSIEVE_ERR_SHAPE;
     }
-    if (k_max <= 0) return VSPARK_ERR_INVALID_ARG;
+    if (k_max <= 0) return POPSIEVE_ERR_INVALID_ARG;
 
     const int32_t V = W->rows;
     const int32_t K = W->cols;
     const int32_t N = X->rows;
     const int32_t M = cand_ids->cols;
 
-    if (X->cols != K || cand_ids->rows != N) return VSPARK_ERR_SHAPE;
-    if (out_logits->rows != N || out_logits->cols != k_max) return VSPARK_ERR_SHAPE;
-    if (out_ids->rows != N || out_ids->cols != k_max) return VSPARK_ERR_SHAPE;
+    if (X->cols != K || cand_ids->rows != N) return POPSIEVE_ERR_SHAPE;
+    if (out_logits->rows != N || out_logits->cols != k_max) return POPSIEVE_ERR_SHAPE;
+    if (out_ids->rows != N || out_ids->cols != k_max) return POPSIEVE_ERR_SHAPE;
 
     for (int32_t n = 0; n < N; ++n) {
         int32_t kn = row_k ? row_k[n] : k_max;
-        if (kn < 1 || kn > k_max) return VSPARK_ERR_INVALID_ARG;
+        if (kn < 1 || kn > k_max) return POPSIEVE_ERR_INVALID_ARG;
     }
 
     int oom_flag = 0;
@@ -1064,10 +1064,10 @@ vspark_status vspark_gather_rerank(
         int32_t * row_oi      = (int32_t *)malloc((size_t)k_max * sizeof(int32_t));
         if (!x_f32 || !cand_scores || !cids_copy || !row_ol || !row_oi) {
             free(x_f32); free(cand_scores); free(cids_copy); free(row_ol); free(row_oi);
-            return VSPARK_ERR_OOM;
+            return POPSIEVE_ERR_OOM;
         }
-        vspark_dequant_row(vspark_row_ptr(X, n), X->dtype, K, x_f32);
-        memcpy(cids_copy, vspark_row_ptr(cand_ids, n), (size_t)M * sizeof(int32_t));
+        popsieve_dequant_row(popsieve_row_ptr(X, n), X->dtype, K, x_f32);
+        memcpy(cids_copy, popsieve_row_ptr(cand_ids, n), (size_t)M * sizeof(int32_t));
 
 #ifdef _OPENMP
 #pragma omp parallel
@@ -1088,8 +1088,8 @@ vspark_status vspark_gather_rerank(
                     if (id < 0 || id >= V) {
                         cand_scores[m] = -INFINITY;
                     } else {
-                        float z = vspark_dot_row_f32(vspark_row_ptr(W, id), W->dtype, K, x_f32, scratch);
-                        cand_scores[m] = vspark_apply_epilog(z, id, epilog);
+                        float z = popsieve_dot_row_f32(popsieve_row_ptr(W, id), W->dtype, K, x_f32, scratch);
+                        cand_scores[m] = popsieve_apply_epilog(z, id, epilog);
                     }
                 }
             }
@@ -1098,7 +1098,7 @@ vspark_status vspark_gather_rerank(
 
         if (oom_flag) {
             free(x_f32); free(cand_scores); free(cids_copy); free(row_ol); free(row_oi);
-            return VSPARK_ERR_OOM;
+            return POPSIEVE_ERR_OOM;
         }
 
         int32_t kn = row_k ? row_k[n] : k_max;
@@ -1109,11 +1109,11 @@ vspark_status vspark_gather_rerank(
         for (int32_t m = 0; m < M; ++m) {
             int32_t id = cids_copy[m];
             if (id < 0 || id >= V) continue;
-            vspark_topk_insert(row_ol, row_oi, kn, cand_scores[m], id);
+            popsieve_topk_insert(row_ol, row_oi, kn, cand_scores[m], id);
         }
 
-        memcpy(vspark_row_ptr_mut(out_logits, n), row_ol, (size_t)k_max * sizeof(float));
-        memcpy(vspark_row_ptr_mut(out_ids,    n), row_oi, (size_t)k_max * sizeof(int32_t));
+        memcpy(popsieve_row_ptr_mut(out_logits, n), row_ol, (size_t)k_max * sizeof(float));
+        memcpy(popsieve_row_ptr_mut(out_ids,    n), row_oi, (size_t)k_max * sizeof(int32_t));
 
         free(x_f32);
         free(cand_scores);
@@ -1122,44 +1122,44 @@ vspark_status vspark_gather_rerank(
         free(row_oi);
     }
 
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
 /* 4b. Joint additive Stage-2 exact gather-GEMV rerank */
 
-vspark_status vspark_joint_gather_rerank(
-    const vspark_tensor * W_base,
-    const vspark_tensor * X,
-    const vspark_tensor * W_delta,
-    const vspark_tensor * H,
-    const vspark_tensor * cand_ids,
+popsieve_status popsieve_joint_gather_rerank(
+    const popsieve_tensor * W_base,
+    const popsieve_tensor * X,
+    const popsieve_tensor * W_delta,
+    const popsieve_tensor * H,
+    const popsieve_tensor * cand_ids,
     const int32_t       * row_k,
     int32_t               k_max,
-    const vspark_epilog * epilog,
-    vspark_tensor       * out_logits,
-    vspark_tensor       * out_ids,
+    const popsieve_epilog * epilog,
+    popsieve_tensor       * out_logits,
+    popsieve_tensor       * out_ids,
     void                * stream) {
     (void)stream;
     if (!W_base || !W_base->data || !X || !X->data ||
         !W_delta || !W_delta->data || !H || !H->data ||
         !cand_ids || !cand_ids->data ||
         !out_logits || !out_logits->data || !out_ids || !out_ids->data) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (!vspark_is_weight_dtype(W_base->dtype) || !vspark_is_weight_dtype(W_delta->dtype) ||
-        !vspark_is_act_dtype(X->dtype) || !vspark_is_act_dtype(H->dtype) ||
-        cand_ids->dtype != VSPARK_DTYPE_I32 ||
-        out_logits->dtype != VSPARK_DTYPE_F32 || out_ids->dtype != VSPARK_DTYPE_I32) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (!popsieve_is_weight_dtype(W_base->dtype) || !popsieve_is_weight_dtype(W_delta->dtype) ||
+        !popsieve_is_act_dtype(X->dtype) || !popsieve_is_act_dtype(H->dtype) ||
+        cand_ids->dtype != POPSIEVE_DTYPE_I32 ||
+        out_logits->dtype != POPSIEVE_DTYPE_F32 || out_ids->dtype != POPSIEVE_DTYPE_I32) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
-    if (!vspark_valid_tensor_stride(W_base) || !vspark_valid_tensor_stride(W_delta) ||
-        !vspark_valid_tensor_stride(X) || !vspark_valid_tensor_stride(H) ||
-        !vspark_valid_tensor_stride(cand_ids) ||
-        !vspark_valid_tensor_stride(out_logits) || !vspark_valid_tensor_stride(out_ids)) {
-        return VSPARK_ERR_SHAPE;
+    if (!popsieve_valid_tensor_stride(W_base) || !popsieve_valid_tensor_stride(W_delta) ||
+        !popsieve_valid_tensor_stride(X) || !popsieve_valid_tensor_stride(H) ||
+        !popsieve_valid_tensor_stride(cand_ids) ||
+        !popsieve_valid_tensor_stride(out_logits) || !popsieve_valid_tensor_stride(out_ids)) {
+        return POPSIEVE_ERR_SHAPE;
     }
-    if (W_delta->rows != W_base->rows) return VSPARK_ERR_SHAPE;
-    if (k_max <= 0) return VSPARK_ERR_INVALID_ARG;
+    if (W_delta->rows != W_base->rows) return POPSIEVE_ERR_SHAPE;
+    if (k_max <= 0) return POPSIEVE_ERR_INVALID_ARG;
 
     const int32_t V = W_base->rows;
     const int32_t K = W_base->cols;
@@ -1171,12 +1171,12 @@ vspark_status vspark_joint_gather_rerank(
         cand_ids->rows != N ||
         out_logits->rows != N || out_logits->cols != k_max ||
         out_ids->rows != N || out_ids->cols != k_max) {
-        return VSPARK_ERR_SHAPE;
+        return POPSIEVE_ERR_SHAPE;
     }
 
     for (int32_t n = 0; n < N; ++n) {
         int32_t kn = row_k ? row_k[n] : k_max;
-        if (kn < 1 || kn > k_max) return VSPARK_ERR_INVALID_ARG;
+        if (kn < 1 || kn > k_max) return POPSIEVE_ERR_INVALID_ARG;
     }
 
     int oom_flag = 0;
@@ -1191,11 +1191,11 @@ vspark_status vspark_joint_gather_rerank(
         int32_t * row_oi      = (int32_t *)malloc((size_t)k_max * sizeof(int32_t));
         if (!x_f32 || !h_f32 || !cand_scores || !cids_copy || !row_ol || !row_oi) {
             free(x_f32); free(h_f32); free(cand_scores); free(cids_copy); free(row_ol); free(row_oi);
-            return VSPARK_ERR_OOM;
+            return POPSIEVE_ERR_OOM;
         }
-        vspark_dequant_row(vspark_row_ptr(X, n), X->dtype, K, x_f32);
-        vspark_dequant_row(vspark_row_ptr(H, n), H->dtype, R, h_f32);
-        memcpy(cids_copy, vspark_row_ptr(cand_ids, n), (size_t)M * sizeof(int32_t));
+        popsieve_dequant_row(popsieve_row_ptr(X, n), X->dtype, K, x_f32);
+        popsieve_dequant_row(popsieve_row_ptr(H, n), H->dtype, R, h_f32);
+        memcpy(cids_copy, popsieve_row_ptr(cand_ids, n), (size_t)M * sizeof(int32_t));
 
 #ifdef _OPENMP
 #pragma omp parallel
@@ -1216,9 +1216,9 @@ vspark_status vspark_joint_gather_rerank(
                     if (id < 0 || id >= V) {
                         cand_scores[m] = -INFINITY;
                     } else {
-                        float z0 = vspark_dot_row_f32(vspark_row_ptr(W_base,  id), W_base->dtype,  K, x_f32, scratch);
-                        float z1 = vspark_dot_row_f32(vspark_row_ptr(W_delta, id), W_delta->dtype, R, h_f32, scratch);
-                        cand_scores[m] = vspark_apply_epilog(z0 + z1, id, epilog);
+                        float z0 = popsieve_dot_row_f32(popsieve_row_ptr(W_base,  id), W_base->dtype,  K, x_f32, scratch);
+                        float z1 = popsieve_dot_row_f32(popsieve_row_ptr(W_delta, id), W_delta->dtype, R, h_f32, scratch);
+                        cand_scores[m] = popsieve_apply_epilog(z0 + z1, id, epilog);
                     }
                 }
             }
@@ -1227,7 +1227,7 @@ vspark_status vspark_joint_gather_rerank(
 
         if (oom_flag) {
             free(x_f32); free(h_f32); free(cand_scores); free(cids_copy); free(row_ol); free(row_oi);
-            return VSPARK_ERR_OOM;
+            return POPSIEVE_ERR_OOM;
         }
 
         int32_t kn = row_k ? row_k[n] : k_max;
@@ -1238,11 +1238,11 @@ vspark_status vspark_joint_gather_rerank(
         for (int32_t m = 0; m < M; ++m) {
             int32_t id = cids_copy[m];
             if (id < 0 || id >= V) continue;
-            vspark_topk_insert(row_ol, row_oi, kn, cand_scores[m], id);
+            popsieve_topk_insert(row_ol, row_oi, kn, cand_scores[m], id);
         }
 
-        memcpy(vspark_row_ptr_mut(out_logits, n), row_ol, (size_t)k_max * sizeof(float));
-        memcpy(vspark_row_ptr_mut(out_ids,    n), row_oi, (size_t)k_max * sizeof(int32_t));
+        memcpy(popsieve_row_ptr_mut(out_logits, n), row_ol, (size_t)k_max * sizeof(float));
+        memcpy(popsieve_row_ptr_mut(out_ids,    n), row_oi, (size_t)k_max * sizeof(int32_t));
 
         free(x_f32);
         free(h_f32);
@@ -1252,32 +1252,32 @@ vspark_status vspark_joint_gather_rerank(
         free(row_oi);
     }
 
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
 /* Exact full-head GEMV + top-k baseline */
 
-vspark_status vspark_full_gemv_topk(
-    const vspark_tensor * W,
-    const vspark_tensor * X,
+popsieve_status popsieve_full_gemv_topk(
+    const popsieve_tensor * W,
+    const popsieve_tensor * X,
     const int32_t       * row_k,
     int32_t               k_max,
-    const vspark_epilog * epilog,
-    vspark_tensor       * out_logits,
-    vspark_tensor       * out_ids) {
+    const popsieve_epilog * epilog,
+    popsieve_tensor       * out_logits,
+    popsieve_tensor       * out_ids) {
     if (!W || !W->data || !X || !X->data ||
         !out_logits || !out_logits->data || !out_ids || !out_ids->data) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (!vspark_is_weight_dtype(W->dtype) || !vspark_is_act_dtype(X->dtype) ||
-        out_logits->dtype != VSPARK_DTYPE_F32 || out_ids->dtype != VSPARK_DTYPE_I32) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (!popsieve_is_weight_dtype(W->dtype) || !popsieve_is_act_dtype(X->dtype) ||
+        out_logits->dtype != POPSIEVE_DTYPE_F32 || out_ids->dtype != POPSIEVE_DTYPE_I32) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
-    if (!vspark_valid_tensor_stride(W) || !vspark_valid_tensor_stride(X) ||
-        !vspark_valid_tensor_stride(out_logits) || !vspark_valid_tensor_stride(out_ids)) {
-        return VSPARK_ERR_SHAPE;
+    if (!popsieve_valid_tensor_stride(W) || !popsieve_valid_tensor_stride(X) ||
+        !popsieve_valid_tensor_stride(out_logits) || !popsieve_valid_tensor_stride(out_ids)) {
+        return POPSIEVE_ERR_SHAPE;
     }
-    if (k_max <= 0) return VSPARK_ERR_INVALID_ARG;
+    if (k_max <= 0) return POPSIEVE_ERR_INVALID_ARG;
 
     const int32_t V = W->rows;
     const int32_t K = W->cols;
@@ -1286,12 +1286,12 @@ vspark_status vspark_full_gemv_topk(
     if (X->cols != K ||
         out_logits->rows != N || out_logits->cols != k_max ||
         out_ids->rows != N || out_ids->cols != k_max) {
-        return VSPARK_ERR_SHAPE;
+        return POPSIEVE_ERR_SHAPE;
     }
 
     for (int32_t n = 0; n < N; ++n) {
         int32_t kn = row_k ? row_k[n] : k_max;
-        if (kn < 1 || kn > k_max) return VSPARK_ERR_INVALID_ARG;
+        if (kn < 1 || kn > k_max) return POPSIEVE_ERR_INVALID_ARG;
     }
 
     const size_t total_out = (size_t)N * (size_t)k_max;
@@ -1300,10 +1300,10 @@ vspark_status vspark_full_gemv_topk(
     int32_t * merged_i = (int32_t *)malloc(total_out * sizeof(int32_t));
     if (!all_x || !merged_l || !merged_i) {
         free(all_x); free(merged_l); free(merged_i);
-        return VSPARK_ERR_OOM;
+        return POPSIEVE_ERR_OOM;
     }
     for (int32_t n = 0; n < N; ++n) {
-        vspark_dequant_row(vspark_row_ptr(X, n), X->dtype, K, all_x + (size_t)n * (size_t)K);
+        popsieve_dequant_row(popsieve_row_ptr(X, n), X->dtype, K, all_x + (size_t)n * (size_t)K);
     }
     for (size_t i = 0; i < total_out; ++i) {
         merged_l[i] = -INFINITY;
@@ -1335,12 +1335,12 @@ vspark_status vspark_full_gemv_topk(
 #pragma omp for schedule(static)
 #endif
             for (int32_t v = 0; v < V; ++v) {
-                const uint8_t * rp = vspark_row_ptr(W, v);
+                const uint8_t * rp = popsieve_row_ptr(W, v);
                 const float   * w_ptr = NULL;
-                if (W->dtype == VSPARK_DTYPE_F32 && (((uintptr_t)rp) % sizeof(float)) == 0) {
+                if (W->dtype == POPSIEVE_DTYPE_F32 && (((uintptr_t)rp) % sizeof(float)) == 0) {
                     w_ptr = (const float *)rp;
                 } else {
-                    vspark_dequant_row(rp, W->dtype, K, scratch);
+                    popsieve_dequant_row(rp, W->dtype, K, scratch);
                     w_ptr = scratch;
                 }
                 for (int32_t n = 0; n < N; ++n) {
@@ -1355,9 +1355,9 @@ vspark_status vspark_full_gemv_topk(
                     }
                     float z = (acc0 + acc1) + (acc2 + acc3);
                     for (; i < K; ++i) z += w_ptr[i] * x[i];
-                    z = vspark_apply_epilog(z, v, epilog);
+                    z = popsieve_apply_epilog(z, v, epilog);
                     int32_t kn = row_k ? row_k[n] : k_max;
-                    vspark_topk_insert(
+                    popsieve_topk_insert(
                         loc_logits + (size_t)n * (size_t)k_max,
                         loc_ids    + (size_t)n * (size_t)k_max,
                         kn, z, v);
@@ -1375,7 +1375,7 @@ vspark_status vspark_full_gemv_topk(
                     for (int32_t i = 0; i < kn; ++i) {
                         int32_t id = loc_ids[(size_t)n * (size_t)k_max + (size_t)i];
                         if (id >= 0) {
-                            vspark_topk_insert(ol, oi, kn, loc_logits[(size_t)n * (size_t)k_max + (size_t)i], id);
+                            popsieve_topk_insert(ol, oi, kn, loc_logits[(size_t)n * (size_t)k_max + (size_t)i], id);
                         }
                     }
                 }
@@ -1388,41 +1388,41 @@ vspark_status vspark_full_gemv_topk(
 
     if (!oom_flag) {
         for (int32_t n = 0; n < N; ++n) {
-            memcpy(vspark_row_ptr_mut(out_logits, n), merged_l + (size_t)n * (size_t)k_max, (size_t)k_max * sizeof(float));
-            memcpy(vspark_row_ptr_mut(out_ids,    n), merged_i + (size_t)n * (size_t)k_max, (size_t)k_max * sizeof(int32_t));
+            memcpy(popsieve_row_ptr_mut(out_logits, n), merged_l + (size_t)n * (size_t)k_max, (size_t)k_max * sizeof(float));
+            memcpy(popsieve_row_ptr_mut(out_ids,    n), merged_i + (size_t)n * (size_t)k_max, (size_t)k_max * sizeof(int32_t));
         }
     }
 
     free(all_x);
     free(merged_l);
     free(merged_i);
-    return oom_flag ? VSPARK_ERR_OOM : VSPARK_OK;
+    return oom_flag ? POPSIEVE_ERR_OOM : POPSIEVE_OK;
 }
 
 /* Utility: dequantize arbitrary rows into F32 */
 
-vspark_status vspark_dequant_rows(
-    const vspark_tensor * W,
+popsieve_status popsieve_dequant_rows(
+    const popsieve_tensor * W,
     const int32_t       * row_ids,
     int32_t               n_rows,
     float               * out_f32) {
-    if (!W || !W->data || !row_ids || !out_f32) return VSPARK_ERR_INVALID_ARG;
-    if (!vspark_is_weight_dtype(W->dtype)) return VSPARK_ERR_UNSUPPORTED;
-    if (!vspark_valid_tensor_stride(W) || n_rows <= 0) {
-        return VSPARK_ERR_SHAPE;
+    if (!W || !W->data || !row_ids || !out_f32) return POPSIEVE_ERR_INVALID_ARG;
+    if (!popsieve_is_weight_dtype(W->dtype)) return POPSIEVE_ERR_UNSUPPORTED;
+    if (!popsieve_valid_tensor_stride(W) || n_rows <= 0) {
+        return POPSIEVE_ERR_SHAPE;
     }
     for (int32_t i = 0; i < n_rows; ++i) {
-        if (row_ids[i] < 0 || row_ids[i] >= W->rows) return VSPARK_ERR_INVALID_ARG;
+        if (row_ids[i] < 0 || row_ids[i] >= W->rows) return POPSIEVE_ERR_INVALID_ARG;
     }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for (int32_t i = 0; i < n_rows; ++i) {
-        vspark_dequant_row(
-            vspark_row_ptr(W, row_ids[i]),
+        popsieve_dequant_row(
+            popsieve_row_ptr(W, row_ids[i]),
             W->dtype,
             W->cols,
             out_f32 + (size_t)i * (size_t)W->cols);
     }
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }

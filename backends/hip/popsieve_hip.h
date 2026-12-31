@@ -1,14 +1,14 @@
-#ifndef VSPARK_HIP_H
-#define VSPARK_HIP_H
+#ifndef POPSIEVE_HIP_H
+#define POPSIEVE_HIP_H
 
-#include "vspark.h"
+#include "popsieve.h"
 #include <hip/hip_runtime.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct vspark_hip_index {
+typedef struct popsieve_hip_index {
     int32_t    V;
     int32_t    V_limit;
     int32_t    V_pad;
@@ -28,24 +28,24 @@ typedef struct vspark_hip_index {
     uint32_t * d_x_inv;        /* [8 * 4 * n_words] */
     float    * d_deltas;       /* [8] */
     int32_t  * d_active_words; /* [n_words] */
-} vspark_hip_index;
+} popsieve_hip_index;
 
-vspark_status vspark_hip_upload_index(
-    const vspark_index * host_idx,
-    vspark_hip_index   * out_dev);
+popsieve_status popsieve_hip_upload_index(
+    const popsieve_index * host_idx,
+    popsieve_hip_index   * out_dev);
 
-void vspark_hip_free_index(vspark_hip_index * dev_idx);
+void popsieve_hip_free_index(popsieve_hip_index * dev_idx);
 
-/* Stage 1 on GPU (bit-exact with C99 vspark_shortlist for tile_rows=256,
+/* Stage 1 on GPU (bit-exact with C99 popsieve_shortlist for tile_rows=256,
  * act_bits in 2..4, r_per_wave in 1..2, n_words <= 512 / K <= 16,384).
  * d_X:       device [N, K] F32 activations
  * d_out_ids: device [N, r_per_wave * n_waves] I32 candidate IDs
  */
-vspark_status vspark_hip_shortlist(
-    const vspark_hip_index        * idx,
+popsieve_status popsieve_hip_shortlist(
+    const popsieve_hip_index        * idx,
     const float                   * d_X,
     int32_t                         N,
-    const vspark_shortlist_params * params,
+    const popsieve_shortlist_params * params,
     int32_t                       * d_out_ids,
     hipStream_t                     stream);
 
@@ -57,9 +57,9 @@ vspark_status vspark_hip_shortlist(
  * d_out_logits: device [N, k_max] F32 exact sorted logits
  * d_out_ids:    device [N, k_max] I32 exact sorted token IDs
  */
-vspark_status vspark_hip_gather_rerank(
+popsieve_status popsieve_hip_gather_rerank(
     const void    * d_W,
-    vspark_dtype    w_dtype,
+    popsieve_dtype    w_dtype,
     int32_t         V,
     int32_t         K,
     const float   * d_X,
@@ -76,4 +76,4 @@ vspark_status vspark_hip_gather_rerank(
 }
 #endif
 
-#endif /* VSPARK_HIP_H */
+#endif /* POPSIEVE_HIP_H */

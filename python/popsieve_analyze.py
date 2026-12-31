@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""VSpark Offline Model Analyzer.
+"""PopSieve Offline Model Analyzer.
 
 Loads any GGUF (single or split) or Safetensors (single or sharded) LM head without
-retraining or full-model RAM allocation, builds 1-bit and 2-bit VSpark indices via
-libvspark, and sweeps recall@k, index memory, and theoretical bandwidth speedups.
+retraining or full-model RAM allocation, builds 1-bit and 2-bit PopSieve indices via
+libpopsieve, and sweeps recall@k, index memory, and theoretical bandwidth speedups.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from typing import Dict, List, Optional, Sequence, Set
 
 import numpy as np
 
-from vspark_io import LoadedHead, load_lm_head
-from vspark_lib import IndexHandle, VSparkLib
+from popsieve_io import LoadedHead, load_lm_head
+from popsieve_lib import IndexHandle, PopSieveLib
 
 _GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -44,7 +44,7 @@ class SweepRow:
 
 
 def _generate_probes(
-    lib: VSparkLib,
+    lib: PopSieveLib,
     head: LoadedHead,
     n_queries: int,
     mode: str,
@@ -140,7 +140,7 @@ def _estimate_bytes(
 
 
 def analyze_model(
-    lib: VSparkLib,
+    lib: PopSieveLib,
     model_path: Path,
     tensor_name: Optional[str],
     activations_path: Optional[Path],
@@ -306,7 +306,7 @@ def _print_report(res: Dict, k_values: Sequence[int]) -> None:
         f"~{res['head_pct_active_est']:.1f}% of {res['active_model_mib_est']:.0f} MiB active)"
     )
     print(
-        f"VSpark Index: 1-bit = {res['index_1b_mib']:.1f} MiB ({res['head_mib']/max(res['index_1b_mib'],0.01):.1f}x smaller) | "
+        f"PopSieve Index: 1-bit = {res['index_1b_mib']:.1f} MiB ({res['head_mib']/max(res['index_1b_mib'],0.01):.1f}x smaller) | "
         f"2-bit = {res['index_2b_mib']:.1f} MiB ({res['head_mib']/max(res['index_2b_mib'],0.01):.1f}x smaller)"
     )
     print(
@@ -364,7 +364,7 @@ def _discover_models(paths: Sequence[str]) -> List[Path]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="VSpark offline LM-head recall & bandwidth analyzer")
+    ap = argparse.ArgumentParser(description="PopSieve offline LM-head recall & bandwidth analyzer")
     ap.add_argument("models", nargs="+", help="Path(s) to .gguf, .safetensors, or directories to scan")
     ap.add_argument("--tensor", default=None, help="Explicit LM-head tensor name (default: auto-detect)")
     ap.add_argument("--activations", type=Path, default=None, help="Optional real activations .npy [N, K]")
@@ -376,10 +376,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=42, help="PRNG seed for synthetic probes")
     ap.add_argument("--quick", action="store_true", help="Run compact sweep (5-6 key configs per model)")
     ap.add_argument("--json", type=Path, default=None, help="Write full structured JSON report to path")
-    ap.add_argument("--lib", type=Path, default=None, help="Path to libvspark shared library")
+    ap.add_argument("--lib", type=Path, default=None, help="Path to libpopsieve shared library")
     args = ap.parse_args(argv)
 
-    lib = VSparkLib(args.lib)
+    lib = PopSieveLib(args.lib)
     targets = _discover_models(args.models)
     if not targets:
         print("No GGUF or Safetensors models found.", file=sys.stderr)

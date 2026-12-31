@@ -14,9 +14,9 @@
     "w_kurtosis_orig": 0.19,
     "w_kurtosis_rot": 0.0
   },
-  "vspark": [
+  "popsieve": [
     {
-      "method": "VSpark 1b/3b@3s full (unrot)",
+      "method": "PopSieve 1b/3b@3s full (unrot)",
       "candidates_m": 1572,
       "stage1_mib": 56.03,
       "stage2_mib": 3.67,
@@ -30,7 +30,7 @@
       }
     },
     {
-      "method": "VSpark 1b/4b@6s full (unrot)",
+      "method": "PopSieve 1b/4b@6s full (unrot)",
       "candidates_m": 1572,
       "stage1_mib": 56.03,
       "stage2_mib": 3.67,
@@ -44,7 +44,7 @@
       }
     },
     {
-      "method": "VSpark-Hadamard 1b/3b@3s full (rot)",
+      "method": "PopSieve-Hadamard 1b/3b@3s full (rot)",
       "candidates_m": 1572,
       "stage1_mib": 56.03,
       "stage2_mib": 3.67,
@@ -58,7 +58,7 @@
       }
     },
     {
-      "method": "VSpark-Hadamard 1b/4b@4s full (rot)",
+      "method": "PopSieve-Hadamard 1b/4b@4s full (rot)",
       "candidates_m": 1572,
       "stage1_mib": 56.03,
       "stage2_mib": 3.67,
@@ -72,7 +72,7 @@
       }
     },
     {
-      "method": "VSpark 1b/3b@3s 50% dyn_x (unrot)",
+      "method": "PopSieve 1b/3b@3s 50% dyn_x (unrot)",
       "candidates_m": 1572,
       "stage1_mib": 28.4,
       "stage2_mib": 3.67,
@@ -86,7 +86,7 @@
       }
     },
     {
-      "method": "VSpark-Hadamard 1b/3b@3s 50% dyn_x",
+      "method": "PopSieve-Hadamard 1b/3b@3s 50% dyn_x",
       "candidates_m": 1572,
       "stage1_mib": 28.4,
       "stage2_mib": 3.67,
@@ -100,7 +100,7 @@
       }
     },
     {
-      "method": "VSpark 2b/4b@6s 50% dyn_x (unrot)",
+      "method": "PopSieve 2b/4b@6s 50% dyn_x (unrot)",
       "candidates_m": 1572,
       "stage1_mib": 56.8,
       "stage2_mib": 3.67,
@@ -114,7 +114,7 @@
       }
     },
     {
-      "method": "VSpark 2b/4b@6s full (unrot)",
+      "method": "PopSieve 2b/4b@6s full (unrot)",
       "candidates_m": 1572,
       "stage1_mib": 112.07,
       "stage2_mib": 3.67,
@@ -128,7 +128,7 @@
       }
     },
     {
-      "method": "VSpark-Hadamard 2b/3b@3s full (rot)",
+      "method": "PopSieve-Hadamard 2b/3b@3s full (rot)",
       "candidates_m": 1572,
       "stage1_mib": 112.07,
       "stage2_mib": 3.67,
@@ -142,7 +142,7 @@
       }
     },
     {
-      "method": "VSpark-Hadamard 2b/4b@4s full (rot)",
+      "method": "PopSieve-Hadamard 2b/4b@4s full (rot)",
       "candidates_m": 1572,
       "stage1_mib": 112.07,
       "stage2_mib": 3.67,

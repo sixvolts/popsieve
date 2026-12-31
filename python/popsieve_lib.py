@@ -1,4 +1,4 @@
-"""ctypes bindings to the VSpark C99 reference shared library (libvspark.so)."""
+"""ctypes bindings to the PopSieve C99 reference shared library (libpopsieve.so)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from vspark_io import LoadedHead, VSPARK_DTYPE_F32
+from popsieve_io import LoadedHead, POPSIEVE_DTYPE_F32
 
-VSPARK_DTYPE_I32 = 9
+POPSIEVE_DTYPE_I32 = 9
 
 ENERGY_MODES = {
     "full": 0,
@@ -21,7 +21,7 @@ ENERGY_MODES = {
 }
 
 
-class _VSparkTensor(ctypes.Structure):
+class _PopSieveTensor(ctypes.Structure):
     _fields_ = [
         ("data", ctypes.c_void_p),
         ("dtype", ctypes.c_int32),
@@ -31,7 +31,7 @@ class _VSparkTensor(ctypes.Structure):
     ]
 
 
-class _VSparkConfig(ctypes.Structure):
+class _PopSieveConfig(ctypes.Structure):
     _fields_ = [
         ("weight_bits", ctypes.c_int32),
         ("tile_rows", ctypes.c_int32),
@@ -40,7 +40,7 @@ class _VSparkConfig(ctypes.Structure):
     ]
 
 
-class _VSparkShortlistParams(ctypes.Structure):
+class _PopSieveShortlistParams(ctypes.Structure):
     _fields_ = [
         ("act_bits", ctypes.c_int32),
         ("r_per_wave", ctypes.c_int32),
@@ -51,7 +51,7 @@ class _VSparkShortlistParams(ctypes.Structure):
     ]
 
 
-class _VSparkEpilog(ctypes.Structure):
+class _PopSieveEpilog(ctypes.Structure):
     _fields_ = [
         ("bias", ctypes.POINTER(ctypes.c_float)),
         ("logit_scale", ctypes.c_float),
@@ -59,7 +59,7 @@ class _VSparkEpilog(ctypes.Structure):
     ]
 
 
-class _VSparkIndex(ctypes.Structure):
+class _PopSieveIndex(ctypes.Structure):
     _fields_ = [
         ("V", ctypes.c_int32),
         ("V_limit", ctypes.c_int32),
@@ -81,30 +81,30 @@ class _VSparkIndex(ctypes.Structure):
 
 
 def _find_lib() -> Path:
-    env = os.environ.get("VSPARK_LIB")
+    env = os.environ.get("POPSIEVE_LIB")
     if env:
         p = Path(env)
         if p.exists():
             return p
     repo_root = Path(__file__).resolve().parent.parent
-    for name in ("libvspark.so", "libvspark.dylib", "vspark.dll"):
+    for name in ("libpopsieve.so", "libpopsieve.dylib", "popsieve.dll"):
         for sub in ("build", "build/Release", "."):
             cand = repo_root / sub / name
             if cand.exists():
                 return cand
     raise FileNotFoundError(
-        "Could not locate libvspark shared library. Build it first:\n"
+        "Could not locate libpopsieve shared library. Build it first:\n"
         f"  cmake -S {repo_root} -B {repo_root / 'build'} -DCMAKE_BUILD_TYPE=Release && "
         f"cmake --build {repo_root / 'build'} -j"
     )
 
 
-def _head_to_tensor(head: LoadedHead) -> Tuple[_VSparkTensor, np.ndarray]:
+def _head_to_tensor(head: LoadedHead) -> Tuple[_PopSieveTensor, np.ndarray]:
     # Zero-copy read-only numpy view into the mmap buffer (bounds-checked to head_bytes)
     view = np.frombuffer(head._mmap, dtype=np.uint8, count=head.head_bytes, offset=head.data_offset)
-    t = _VSparkTensor(
+    t = _PopSieveTensor(
         data=ctypes.c_void_p(int(view.ctypes.data)),
-        dtype=head.vspark_dtype,
+        dtype=head.popsieve_dtype,
         rows=head.V,
         cols=head.K,
         row_stride_bytes=0,
@@ -113,7 +113,7 @@ def _head_to_tensor(head: LoadedHead) -> Tuple[_VSparkTensor, np.ndarray]:
 
 
 class IndexHandle:
-    def __init__(self, lib: "VSparkLib", c_idx: _VSparkIndex):
+    def __init__(self, lib: "PopSieveLib", c_idx: _PopSieveIndex):
         self._lib = lib
         self._c = c_idx
         self._freed = False
@@ -143,7 +143,7 @@ class IndexHandle:
 
     def free(self) -> None:
         if not self._freed:
-            self._lib._cdll.vspark_free_index(ctypes.byref(self._c))
+            self._lib._cdll.popsieve_free_index(ctypes.byref(self._c))
             self._freed = True
 
     def __del__(self) -> None:
@@ -156,7 +156,7 @@ class IndexHandle:
         self.free()
 
 
-class VSparkLib:
+class PopSieveLib:
     def __init__(self, lib_path: Optional[str | Path] = None):
         path = Path(lib_path) if lib_path else _find_lib()
         self._cdll = ctypes.CDLL(str(path))
@@ -164,64 +164,64 @@ class VSparkLib:
 
     def _setup_signatures(self) -> None:
         c = self._cdll
-        c.vspark_status_str.argtypes = [ctypes.c_int32]
-        c.vspark_status_str.restype = ctypes.c_char_p
+        c.popsieve_status_str.argtypes = [ctypes.c_int32]
+        c.popsieve_status_str.restype = ctypes.c_char_p
 
-        c.vspark_build_index.argtypes = [
-            ctypes.POINTER(_VSparkTensor),
-            ctypes.POINTER(_VSparkConfig),
-            ctypes.POINTER(_VSparkIndex),
+        c.popsieve_build_index.argtypes = [
+            ctypes.POINTER(_PopSieveTensor),
+            ctypes.POINTER(_PopSieveConfig),
+            ctypes.POINTER(_PopSieveIndex),
         ]
-        c.vspark_build_index.restype = ctypes.c_int32
+        c.popsieve_build_index.restype = ctypes.c_int32
 
-        c.vspark_free_index.argtypes = [ctypes.POINTER(_VSparkIndex)]
-        c.vspark_free_index.restype = None
+        c.popsieve_free_index.argtypes = [ctypes.POINTER(_PopSieveIndex)]
+        c.popsieve_free_index.restype = None
 
-        c.vspark_shortlist.argtypes = [
-            ctypes.POINTER(_VSparkIndex),
-            ctypes.POINTER(_VSparkTensor),
-            ctypes.POINTER(_VSparkShortlistParams),
-            ctypes.POINTER(_VSparkTensor),
+        c.popsieve_shortlist.argtypes = [
+            ctypes.POINTER(_PopSieveIndex),
+            ctypes.POINTER(_PopSieveTensor),
+            ctypes.POINTER(_PopSieveShortlistParams),
+            ctypes.POINTER(_PopSieveTensor),
             ctypes.c_void_p,
         ]
-        c.vspark_shortlist.restype = ctypes.c_int32
+        c.popsieve_shortlist.restype = ctypes.c_int32
 
-        c.vspark_gather_rerank.argtypes = [
-            ctypes.POINTER(_VSparkTensor),
-            ctypes.POINTER(_VSparkTensor),
-            ctypes.POINTER(_VSparkTensor),
+        c.popsieve_gather_rerank.argtypes = [
+            ctypes.POINTER(_PopSieveTensor),
+            ctypes.POINTER(_PopSieveTensor),
+            ctypes.POINTER(_PopSieveTensor),
             ctypes.POINTER(ctypes.c_int32),
             ctypes.c_int32,
-            ctypes.POINTER(_VSparkEpilog),
-            ctypes.POINTER(_VSparkTensor),
-            ctypes.POINTER(_VSparkTensor),
+            ctypes.POINTER(_PopSieveEpilog),
+            ctypes.POINTER(_PopSieveTensor),
+            ctypes.POINTER(_PopSieveTensor),
             ctypes.c_void_p,
         ]
-        c.vspark_gather_rerank.restype = ctypes.c_int32
+        c.popsieve_gather_rerank.restype = ctypes.c_int32
 
-        c.vspark_full_gemv_topk.argtypes = [
-            ctypes.POINTER(_VSparkTensor),
-            ctypes.POINTER(_VSparkTensor),
+        c.popsieve_full_gemv_topk.argtypes = [
+            ctypes.POINTER(_PopSieveTensor),
+            ctypes.POINTER(_PopSieveTensor),
             ctypes.POINTER(ctypes.c_int32),
             ctypes.c_int32,
-            ctypes.POINTER(_VSparkEpilog),
-            ctypes.POINTER(_VSparkTensor),
-            ctypes.POINTER(_VSparkTensor),
+            ctypes.POINTER(_PopSieveEpilog),
+            ctypes.POINTER(_PopSieveTensor),
+            ctypes.POINTER(_PopSieveTensor),
         ]
-        c.vspark_full_gemv_topk.restype = ctypes.c_int32
+        c.popsieve_full_gemv_topk.restype = ctypes.c_int32
 
-        c.vspark_dequant_rows.argtypes = [
-            ctypes.POINTER(_VSparkTensor),
+        c.popsieve_dequant_rows.argtypes = [
+            ctypes.POINTER(_PopSieveTensor),
             ctypes.POINTER(ctypes.c_int32),
             ctypes.c_int32,
             ctypes.POINTER(ctypes.c_float),
         ]
-        c.vspark_dequant_rows.restype = ctypes.c_int32
+        c.popsieve_dequant_rows.restype = ctypes.c_int32
 
     def _check(self, rc: int, op: str) -> None:
         if rc != 0:
-            msg = self._cdll.vspark_status_str(rc).decode("utf-8", errors="replace")
-            raise RuntimeError(f"vspark {op} failed with {msg} ({rc})")
+            msg = self._cdll.popsieve_status_str(rc).decode("utf-8", errors="replace")
+            raise RuntimeError(f"popsieve {op} failed with {msg} ({rc})")
 
     def build_index(
         self,
@@ -232,14 +232,14 @@ class VSparkLib:
         tau_ratio: float = 1.2302,
     ) -> IndexHandle:
         t_w, _keep = _head_to_tensor(head)
-        cfg = _VSparkConfig(
+        cfg = _PopSieveConfig(
             weight_bits=weight_bits,
             tile_rows=tile_rows,
             v_limit=v_limit,
             two_bit_tau_ratio=tau_ratio,
         )
-        c_idx = _VSparkIndex()
-        rc = self._cdll.vspark_build_index(ctypes.byref(t_w), ctypes.byref(cfg), ctypes.byref(c_idx))
+        c_idx = _PopSieveIndex()
+        rc = self._cdll.popsieve_build_index(ctypes.byref(t_w), ctypes.byref(cfg), ctypes.byref(c_idx))
         self._check(rc, "build_index")
         return IndexHandle(self, c_idx)
 
@@ -247,7 +247,7 @@ class VSparkLib:
         ids = np.ascontiguousarray(row_ids, dtype=np.int32)
         out = np.empty((ids.size, head.K), dtype=np.float32)
         t_w, _keep = _head_to_tensor(head)
-        rc = self._cdll.vspark_dequant_rows(
+        rc = self._cdll.popsieve_dequant_rows(
             ctypes.byref(t_w),
             ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             int(ids.size),
@@ -278,9 +278,9 @@ class VSparkLib:
         M = r_per_wave * idx.n_waves
         out_ids = np.empty((N, M), dtype=np.int32)
 
-        t_x = _VSparkTensor(X_c.ctypes.data, VSPARK_DTYPE_F32, N, K, 0)
-        t_o = _VSparkTensor(out_ids.ctypes.data, VSPARK_DTYPE_I32, N, M, 0)
-        params = _VSparkShortlistParams(
+        t_x = _PopSieveTensor(X_c.ctypes.data, POPSIEVE_DTYPE_F32, N, K, 0)
+        t_o = _PopSieveTensor(out_ids.ctypes.data, POPSIEVE_DTYPE_I32, N, M, 0)
+        params = _PopSieveShortlistParams(
             act_bits=act_bits,
             r_per_wave=r_per_wave,
             max_words=max_words,
@@ -288,7 +288,7 @@ class VSparkLib:
             clip_sigma=clip_sigma,
             micro_batch=micro_batch,
         )
-        rc = self._cdll.vspark_shortlist(
+        rc = self._cdll.popsieve_shortlist(
             ctypes.byref(idx._c),
             ctypes.byref(t_x),
             ctypes.byref(params),
@@ -319,12 +319,12 @@ class VSparkLib:
         out_ids = np.empty((N, k_max), dtype=np.int32)
 
         t_w, _keep = _head_to_tensor(head)
-        t_x = _VSparkTensor(X_c.ctypes.data, VSPARK_DTYPE_F32, N, K, 0)
-        t_c = _VSparkTensor(c_c.ctypes.data, VSPARK_DTYPE_I32, c_rows, M, 0)
-        t_ol = _VSparkTensor(out_logits.ctypes.data, VSPARK_DTYPE_F32, N, k_max, 0)
-        t_oi = _VSparkTensor(out_ids.ctypes.data, VSPARK_DTYPE_I32, N, k_max, 0)
+        t_x = _PopSieveTensor(X_c.ctypes.data, POPSIEVE_DTYPE_F32, N, K, 0)
+        t_c = _PopSieveTensor(c_c.ctypes.data, POPSIEVE_DTYPE_I32, c_rows, M, 0)
+        t_ol = _PopSieveTensor(out_logits.ctypes.data, POPSIEVE_DTYPE_F32, N, k_max, 0)
+        t_oi = _PopSieveTensor(out_ids.ctypes.data, POPSIEVE_DTYPE_I32, N, k_max, 0)
 
-        rc = self._cdll.vspark_gather_rerank(
+        rc = self._cdll.popsieve_gather_rerank(
             ctypes.byref(t_w), ctypes.byref(t_x), ctypes.byref(t_c),
             None, k_max, None, ctypes.byref(t_ol), ctypes.byref(t_oi), None
         )
@@ -347,11 +347,11 @@ class VSparkLib:
         out_ids = np.empty((N, k_max), dtype=np.int32)
 
         t_w, _keep = _head_to_tensor(head)
-        t_x = _VSparkTensor(X_c.ctypes.data, VSPARK_DTYPE_F32, N, K, 0)
-        t_ol = _VSparkTensor(out_logits.ctypes.data, VSPARK_DTYPE_F32, N, k_max, 0)
-        t_oi = _VSparkTensor(out_ids.ctypes.data, VSPARK_DTYPE_I32, N, k_max, 0)
+        t_x = _PopSieveTensor(X_c.ctypes.data, POPSIEVE_DTYPE_F32, N, K, 0)
+        t_ol = _PopSieveTensor(out_logits.ctypes.data, POPSIEVE_DTYPE_F32, N, k_max, 0)
+        t_oi = _PopSieveTensor(out_ids.ctypes.data, POPSIEVE_DTYPE_I32, N, k_max, 0)
 
-        rc = self._cdll.vspark_full_gemv_topk(
+        rc = self._cdll.popsieve_full_gemv_topk(
             ctypes.byref(t_w), ctypes.byref(t_x),
             None, k_max, None, ctypes.byref(t_ol), ctypes.byref(t_oi)
         )

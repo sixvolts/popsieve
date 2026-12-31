@@ -1,4 +1,4 @@
-#include "vspark_hip.h"
+#include "popsieve_hip.h"
 
 #include <hip/hip_fp16.h>
 #include <cfloat>
@@ -6,9 +6,9 @@
 #include <cstdint>
 #include <cstring>
 
-#define VSPARK_HIP_TILE_ROWS  256
-#define VSPARK_HIP_MAX_CHUNK  8
-#define VSPARK_HIP_MAX_WORDS  512 /* Supports K up to 16,384 */
+#define POPSIEVE_HIP_TILE_ROWS  256
+#define POPSIEVE_HIP_MAX_CHUNK  8
+#define POPSIEVE_HIP_MAX_WORDS  512 /* Supports K up to 16,384 */
 
 static inline __device__ float hip_fp16_bits_to_f32(uint16_t h) {
     __half hv;
@@ -20,7 +20,7 @@ static inline __device__ float hip_fp16_bits_to_f32(uint16_t h) {
  * and select top-n_active words (dynamic_x / static_w / hybrid / full).
  * Launched with grid=(1), block=(256).
  */
-__global__ void k_vspark_prep(
+__global__ void k_popsieve_prep(
     const float   * __restrict__ X,
     int32_t                      n_chunk,
     int32_t                      K,
@@ -35,8 +35,8 @@ __global__ void k_vspark_prep(
     float         * __restrict__ out_deltas,     /* [n_chunk] */
     int32_t       * __restrict__ out_active_words) {
     __shared__ double s_red[256];
-    __shared__ float  s_we_sum[VSPARK_HIP_MAX_WORDS];
-    __shared__ int32_t s_word_idx[VSPARK_HIP_MAX_WORDS];
+    __shared__ float  s_we_sum[POPSIEVE_HIP_MAX_WORDS];
+    __shared__ int32_t s_word_idx[POPSIEVE_HIP_MAX_WORDS];
 
     const int tid = (int)threadIdx.x;
     for (int w = tid; w < n_words; w += 256) {
@@ -138,12 +138,12 @@ __global__ void k_vspark_prep(
     }
 
     /* 4. Select active words (parallel O(n_words) rank count — <2 us instead of serial O(n^2)!) */
-    if (energy_mode == VSPARK_ENERGY_FULL || n_active >= n_words) {
+    if (energy_mode == POPSIEVE_ENERGY_FULL || n_active >= n_words) {
         for (int w = tid; w < n_words; w += 256) out_active_words[w] = w;
         return;
     }
 
-    if (energy_mode == VSPARK_ENERGY_STATIC_W) {
+    if (energy_mode == POPSIEVE_ENERGY_STATIC_W) {
         /* Mark top-n_active static words in parallel, then compact in ascending word order */
         for (int w = tid; w < n_words; w += 256) s_word_idx[w] = 0;
         __syncthreads();
@@ -158,7 +158,7 @@ __global__ void k_vspark_prep(
         return;
     }
 
-    if (energy_mode == VSPARK_ENERGY_HYBRID) {
+    if (energy_mode == POPSIEVE_ENERGY_HYBRID) {
         for (int w = tid; w < n_words; w += 256) {
             s_we_sum[w] *= word_w_energy[w];
         }
@@ -190,7 +190,7 @@ __global__ void k_vspark_prep(
  * streaming sign_table (+ mag_table for 2b) ONCE per active word.
  */
 template <int WEIGHT_BITS, int ACT_BITS>
-__global__ void k_vspark_shortlist(
+__global__ void k_popsieve_shortlist(
     const uint32_t * __restrict__ sign_table,
     const uint32_t * __restrict__ mag_table,
     const uint32_t * __restrict__ x_inv_all,    /* [n_chunk, ACT_BITS, n_words] */
@@ -209,10 +209,10 @@ __global__ void k_vspark_shortlist(
     const int wave     = (int)blockIdx.x;
     const int local    = (int)threadIdx.x;
     const int orig_row = local * n_waves + wave;
-    const size_t slot  = (size_t)wave * VSPARK_HIP_TILE_ROWS + (size_t)local;
+    const size_t slot  = (size_t)wave * POPSIEVE_HIP_TILE_ROWS + (size_t)local;
 
-    __shared__ int32_t  s_aw[VSPARK_HIP_MAX_WORDS];
-    __shared__ float    s_deltas[VSPARK_HIP_MAX_CHUNK];
+    __shared__ int32_t  s_aw[POPSIEVE_HIP_MAX_WORDS];
+    __shared__ float    s_deltas[POPSIEVE_HIP_MAX_CHUNK];
     __shared__ float    s_scores[256];
     __shared__ int32_t  s_ids[256];
     /* Pre-inverted bitplanes for active words only: [n_chunk * ACT_BITS * n_active] */
@@ -248,9 +248,9 @@ __global__ void k_vspark_shortlist(
         k_eff -= (32 - tail_bits);
     }
 
-    int32_t acc_weighted[VSPARK_HIP_MAX_CHUNK];
+    int32_t acc_weighted[POPSIEVE_HIP_MAX_CHUNK];
     #pragma unroll
-    for (int c = 0; c < VSPARK_HIP_MAX_CHUNK; ++c) acc_weighted[c] = 0;
+    for (int c = 0; c < POPSIEVE_HIP_MAX_CHUNK; ++c) acc_weighted[c] = 0;
 
     int32_t active_hi = 0;
 
@@ -349,7 +349,7 @@ __global__ void k_vspark_shortlist(
 /* Kernel 3a: Exact Stage-2 Gather-GEMV for Q8_0 weights (8 candidates per 256-thread block,
  * 32 threads/cand). Uses barrier-free 32-lane warp shuffles (portable Wave32 & Wave64, no early-return UB).
  */
-__global__ void k_vspark_gather_q8_0(
+__global__ void k_popsieve_gather_q8_0(
     const uint8_t * __restrict__ W_q8,
     const float   * __restrict__ X,
     const int32_t * __restrict__ cand_ids,
@@ -399,7 +399,7 @@ __global__ void k_vspark_gather_q8_0(
 }
 
 /* Kernel 3b: Exact Stage-2 Gather-GEMV for F32 weights (barrier-free 32-lane warp shuffles) */
-__global__ void k_vspark_gather_f32(
+__global__ void k_popsieve_gather_f32(
     const float   * __restrict__ W_f32,
     const float   * __restrict__ X,
     const int32_t * __restrict__ cand_ids,
@@ -435,7 +435,7 @@ __global__ void k_vspark_gather_f32(
 }
 
 /* Kernel 4: Deterministic Stage-2 top-k over M shortlisted candidates per row (grid=(N), block=(256)) */
-__global__ void k_vspark_stage2_topk(
+__global__ void k_popsieve_stage2_topk(
     const float   * __restrict__ cand_scores,
     const int32_t * __restrict__ cand_ids,
     int32_t                      V,
@@ -503,23 +503,23 @@ __global__ void k_vspark_stage2_topk(
 
 /* Host API */
 
-extern "C" vspark_status vspark_hip_upload_index(
-    const vspark_index * host_idx,
-    vspark_hip_index   * out_dev) {
+extern "C" popsieve_status popsieve_hip_upload_index(
+    const popsieve_index * host_idx,
+    popsieve_hip_index   * out_dev) {
     if (!host_idx || !host_idx->sign_table || !host_idx->word_w_energy ||
         !host_idx->static_word_order || !out_dev) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (host_idx->weight_bits != 1 && host_idx->weight_bits != 2) return VSPARK_ERR_INVALID_ARG;
-    if (host_idx->weight_bits == 2 && !host_idx->mag_table) return VSPARK_ERR_INVALID_ARG;
+    if (host_idx->weight_bits != 1 && host_idx->weight_bits != 2) return POPSIEVE_ERR_INVALID_ARG;
+    if (host_idx->weight_bits == 2 && !host_idx->mag_table) return POPSIEVE_ERR_INVALID_ARG;
     if (host_idx->V <= 0 || host_idx->K <= 0 || host_idx->n_words <= 0 || host_idx->n_waves <= 0) {
-        return VSPARK_ERR_SHAPE;
+        return POPSIEVE_ERR_SHAPE;
     }
-    if (host_idx->V_limit <= 0 || host_idx->V_limit > host_idx->V) return VSPARK_ERR_INVALID_ARG;
-    if (host_idx->tile_rows != VSPARK_HIP_TILE_ROWS) return VSPARK_ERR_UNSUPPORTED;
-    if (host_idx->n_words > VSPARK_HIP_MAX_WORDS) return VSPARK_ERR_UNSUPPORTED;
+    if (host_idx->V_limit <= 0 || host_idx->V_limit > host_idx->V) return POPSIEVE_ERR_INVALID_ARG;
+    if (host_idx->tile_rows != POPSIEVE_HIP_TILE_ROWS) return POPSIEVE_ERR_UNSUPPORTED;
+    if (host_idx->n_words > POPSIEVE_HIP_MAX_WORDS) return POPSIEVE_ERR_UNSUPPORTED;
     if ((int64_t)host_idx->n_waves * (int64_t)host_idx->tile_rows > (int64_t)host_idx->V_pad) {
-        return VSPARK_ERR_SHAPE;
+        return POPSIEVE_ERR_SHAPE;
     }
 
     memset(out_dev, 0, sizeof(*out_dev));
@@ -534,33 +534,33 @@ extern "C" vspark_status vspark_hip_upload_index(
     out_dev->index_bytes = host_idx->index_bytes;
 
     size_t tbl_bytes = (size_t)(host_idx->n_words + 1) * (size_t)host_idx->V_pad * sizeof(uint32_t);
-    vspark_status err = VSPARK_ERR_OOM;
+    popsieve_status err = POPSIEVE_ERR_OOM;
 
     if (hipMalloc(&out_dev->d_sign_table, tbl_bytes) != hipSuccess) goto fail;
-    if (hipMemcpy(out_dev->d_sign_table, host_idx->sign_table, tbl_bytes, hipMemcpyHostToDevice) != hipSuccess) { err = VSPARK_ERR_INVALID_ARG; goto fail; }
+    if (hipMemcpy(out_dev->d_sign_table, host_idx->sign_table, tbl_bytes, hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
 
     if (host_idx->weight_bits == 2) {
         if (hipMalloc(&out_dev->d_mag_table, tbl_bytes) != hipSuccess) goto fail;
-        if (hipMemcpy(out_dev->d_mag_table, host_idx->mag_table, tbl_bytes, hipMemcpyHostToDevice) != hipSuccess) { err = VSPARK_ERR_INVALID_ARG; goto fail; }
+        if (hipMemcpy(out_dev->d_mag_table, host_idx->mag_table, tbl_bytes, hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
     }
 
     if (hipMalloc(&out_dev->d_word_w_energy, (size_t)host_idx->n_words * sizeof(float)) != hipSuccess) goto fail;
-    if (hipMemcpy(out_dev->d_word_w_energy, host_idx->word_w_energy, (size_t)host_idx->n_words * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) { err = VSPARK_ERR_INVALID_ARG; goto fail; }
+    if (hipMemcpy(out_dev->d_word_w_energy, host_idx->word_w_energy, (size_t)host_idx->n_words * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
 
     if (hipMalloc(&out_dev->d_static_word_order, (size_t)host_idx->n_words * sizeof(int32_t)) != hipSuccess) goto fail;
-    if (hipMemcpy(out_dev->d_static_word_order, host_idx->static_word_order, (size_t)host_idx->n_words * sizeof(int32_t), hipMemcpyHostToDevice) != hipSuccess) { err = VSPARK_ERR_INVALID_ARG; goto fail; }
+    if (hipMemcpy(out_dev->d_static_word_order, host_idx->static_word_order, (size_t)host_idx->n_words * sizeof(int32_t), hipMemcpyHostToDevice) != hipSuccess) { err = POPSIEVE_ERR_INVALID_ARG; goto fail; }
 
-    if (hipMalloc(&out_dev->d_x_inv, (size_t)VSPARK_HIP_MAX_CHUNK * 4 * (size_t)host_idx->n_words * sizeof(uint32_t)) != hipSuccess) goto fail;
-    if (hipMalloc(&out_dev->d_deltas, (size_t)VSPARK_HIP_MAX_CHUNK * sizeof(float)) != hipSuccess) goto fail;
+    if (hipMalloc(&out_dev->d_x_inv, (size_t)POPSIEVE_HIP_MAX_CHUNK * 4 * (size_t)host_idx->n_words * sizeof(uint32_t)) != hipSuccess) goto fail;
+    if (hipMalloc(&out_dev->d_deltas, (size_t)POPSIEVE_HIP_MAX_CHUNK * sizeof(float)) != hipSuccess) goto fail;
     if (hipMalloc(&out_dev->d_active_words, (size_t)host_idx->n_words * sizeof(int32_t)) != hipSuccess) goto fail;
 
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 fail:
-    vspark_hip_free_index(out_dev);
+    popsieve_hip_free_index(out_dev);
     return err;
 }
 
-extern "C" void vspark_hip_free_index(vspark_hip_index * dev_idx) {
+extern "C" void popsieve_hip_free_index(popsieve_hip_index * dev_idx) {
     if (!dev_idx) return;
     if (dev_idx->d_sign_table)        (void)hipFree(dev_idx->d_sign_table);
     if (dev_idx->d_mag_table)         (void)hipFree(dev_idx->d_mag_table);
@@ -572,49 +572,49 @@ extern "C" void vspark_hip_free_index(vspark_hip_index * dev_idx) {
     memset(dev_idx, 0, sizeof(*dev_idx));
 }
 
-extern "C" vspark_status vspark_hip_shortlist(
-    const vspark_hip_index        * idx,
+extern "C" popsieve_status popsieve_hip_shortlist(
+    const popsieve_hip_index        * idx,
     const float                   * d_X,
     int32_t                         N,
-    const vspark_shortlist_params * params_in,
+    const popsieve_shortlist_params * params_in,
     int32_t                       * d_out_ids,
     hipStream_t                     stream) {
     if (!idx || !idx->d_sign_table || !idx->d_x_inv || !idx->d_deltas || !idx->d_active_words ||
         !d_X || !d_out_ids || N <= 0) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
-    if (idx->weight_bits != 1 && idx->weight_bits != 2) return VSPARK_ERR_INVALID_ARG;
-    if (idx->weight_bits == 2 && !idx->d_mag_table) return VSPARK_ERR_INVALID_ARG;
-    if (idx->tile_rows != VSPARK_HIP_TILE_ROWS) return VSPARK_ERR_UNSUPPORTED;
-    if (idx->n_words <= 0 || idx->n_words > VSPARK_HIP_MAX_WORDS || idx->n_waves <= 0) {
-        return VSPARK_ERR_UNSUPPORTED;
+    if (idx->weight_bits != 1 && idx->weight_bits != 2) return POPSIEVE_ERR_INVALID_ARG;
+    if (idx->weight_bits == 2 && !idx->d_mag_table) return POPSIEVE_ERR_INVALID_ARG;
+    if (idx->tile_rows != POPSIEVE_HIP_TILE_ROWS) return POPSIEVE_ERR_UNSUPPORTED;
+    if (idx->n_words <= 0 || idx->n_words > POPSIEVE_HIP_MAX_WORDS || idx->n_waves <= 0) {
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
 
-    vspark_shortlist_params p = params_in ? *params_in : vspark_default_shortlist_params();
+    popsieve_shortlist_params p = params_in ? *params_in : popsieve_default_shortlist_params();
     if (p.act_bits    == 0) p.act_bits    = 3;
     if (p.r_per_wave  == 0) p.r_per_wave  = 2;
-    if (p.micro_batch <= 0) p.micro_batch = VSPARK_HIP_MAX_CHUNK;
-    if (!std::isfinite(p.clip_sigma)) return VSPARK_ERR_INVALID_ARG;
+    if (p.micro_batch <= 0) p.micro_batch = POPSIEVE_HIP_MAX_CHUNK;
+    if (!std::isfinite(p.clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(p.clip_sigma > 0.0f)) p.clip_sigma = 3.0f;
-    if (p.act_bits < 2 || p.act_bits > 4) return VSPARK_ERR_UNSUPPORTED;
-    if (p.r_per_wave < 1 || p.r_per_wave > 2) return VSPARK_ERR_UNSUPPORTED;
-    if (p.max_words < 0 || p.energy_mode < VSPARK_ENERGY_FULL || p.energy_mode > VSPARK_ENERGY_HYBRID) {
-        return VSPARK_ERR_INVALID_ARG;
+    if (p.act_bits < 2 || p.act_bits > 4) return POPSIEVE_ERR_UNSUPPORTED;
+    if (p.r_per_wave < 1 || p.r_per_wave > 2) return POPSIEVE_ERR_UNSUPPORTED;
+    if (p.max_words < 0 || p.energy_mode < POPSIEVE_ENERGY_FULL || p.energy_mode > POPSIEVE_ENERGY_HYBRID) {
+        return POPSIEVE_ERR_INVALID_ARG;
     }
 
-    const int32_t n_active = (p.energy_mode == VSPARK_ENERGY_FULL || p.max_words == 0 || p.max_words >= idx->n_words)
+    const int32_t n_active = (p.energy_mode == POPSIEVE_ENERGY_FULL || p.max_words == 0 || p.max_words >= idx->n_words)
                              ? idx->n_words : p.max_words;
 
     /* Clamp chunk_cap so static + dynamic LDS strictly fits within 64 KiB (even at n_active=512, act_bits=4) */
-    const size_t static_lds    = (size_t)VSPARK_HIP_MAX_WORDS * sizeof(int32_t)
-                               + (size_t)VSPARK_HIP_MAX_CHUNK * sizeof(float)
+    const size_t static_lds    = (size_t)POPSIEVE_HIP_MAX_WORDS * sizeof(int32_t)
+                               + (size_t)POPSIEVE_HIP_MAX_CHUNK * sizeof(float)
                                + 256 * sizeof(float) + 256 * sizeof(int32_t);
     const size_t max_dyn_lds   = 65536u - static_lds;
     const size_t bytes_per_row = (size_t)p.act_bits * (size_t)n_active * sizeof(uint32_t);
     const int32_t max_lds_chunk = (int32_t)(max_dyn_lds / bytes_per_row);
-    if (max_lds_chunk < 1) return VSPARK_ERR_UNSUPPORTED;
+    if (max_lds_chunk < 1) return POPSIEVE_ERR_UNSUPPORTED;
 
-    int32_t chunk_cap = (p.micro_batch < VSPARK_HIP_MAX_CHUNK) ? p.micro_batch : VSPARK_HIP_MAX_CHUNK;
+    int32_t chunk_cap = (p.micro_batch < POPSIEVE_HIP_MAX_CHUNK) ? p.micro_batch : POPSIEVE_HIP_MAX_CHUNK;
     if (chunk_cap > max_lds_chunk) chunk_cap = max_lds_chunk;
     if (chunk_cap > N) chunk_cap = N;
 
@@ -624,20 +624,20 @@ extern "C" vspark_status vspark_hip_shortlist(
         int32_t n_chunk = (N - n0 < chunk_cap) ? (N - n0) : chunk_cap;
 
         hipLaunchKernelGGL(
-            k_vspark_prep, dim3(1), dim3(256), 0, stream,
+            k_popsieve_prep, dim3(1), dim3(256), 0, stream,
             d_X + (size_t)n0 * (size_t)idx->K,
             n_chunk, idx->K, idx->n_words, p.act_bits, p.clip_sigma,
             (int32_t)p.energy_mode, n_active,
             idx->d_word_w_energy, idx->d_static_word_order,
             idx->d_x_inv, idx->d_deltas, idx->d_active_words);
-        if (hipGetLastError() != hipSuccess) return VSPARK_ERR_INVALID_ARG;
+        if (hipGetLastError() != hipSuccess) return POPSIEVE_ERR_INVALID_ARG;
 
         size_t lds_bytes = (size_t)n_chunk * (size_t)p.act_bits * (size_t)n_active * sizeof(uint32_t);
         int32_t * dst_ids = d_out_ids + (size_t)n0 * (size_t)M;
 
         #define LAUNCH_SL(WB, AB) \
             hipLaunchKernelGGL( \
-                HIP_KERNEL_NAME(k_vspark_shortlist<WB, AB>), \
+                HIP_KERNEL_NAME(k_popsieve_shortlist<WB, AB>), \
                 dim3(idx->n_waves), dim3(256), lds_bytes, stream, \
                 idx->d_sign_table, idx->d_mag_table, idx->d_x_inv, idx->d_deltas, idx->d_active_words, \
                 n_chunk, idx->V_limit, idx->V_pad, idx->K, idx->n_words, idx->n_waves, \
@@ -653,15 +653,15 @@ extern "C" vspark_status vspark_hip_shortlist(
             else                      LAUNCH_SL(2, 4);
         }
         #undef LAUNCH_SL
-        if (hipGetLastError() != hipSuccess) return VSPARK_ERR_INVALID_ARG;
+        if (hipGetLastError() != hipSuccess) return POPSIEVE_ERR_INVALID_ARG;
     }
 
-    return VSPARK_OK;
+    return POPSIEVE_OK;
 }
 
-extern "C" vspark_status vspark_hip_gather_rerank(
+extern "C" popsieve_status popsieve_hip_gather_rerank(
     const void    * d_W,
-    vspark_dtype    w_dtype,
+    popsieve_dtype    w_dtype,
     int32_t         V,
     int32_t         K,
     const float   * d_X,
@@ -674,29 +674,29 @@ extern "C" vspark_status vspark_hip_gather_rerank(
     int32_t       * d_out_ids,
     hipStream_t     stream) {
     if (!d_W || !d_X || !d_cand_ids || !d_cand_scores || !d_out_logits || !d_out_ids) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
     if (V <= 0 || K <= 0 || N <= 0 || M <= 0 || k_max <= 0 || k_max > 64) {
-        return VSPARK_ERR_INVALID_ARG;
+        return POPSIEVE_ERR_INVALID_ARG;
     }
 
     dim3 grid((uint32_t)((M + 7) / 8), (uint32_t)N);
-    if (w_dtype == VSPARK_DTYPE_Q8_0) {
-        if (K % 32 != 0) return VSPARK_ERR_SHAPE;
+    if (w_dtype == POPSIEVE_DTYPE_Q8_0) {
+        if (K % 32 != 0) return POPSIEVE_ERR_SHAPE;
         hipLaunchKernelGGL(
-            k_vspark_gather_q8_0, grid, dim3(256), 0, stream,
+            k_popsieve_gather_q8_0, grid, dim3(256), 0, stream,
             (const uint8_t *)d_W, d_X, d_cand_ids, V, K, M, d_cand_scores);
-    } else if (w_dtype == VSPARK_DTYPE_F32) {
+    } else if (w_dtype == POPSIEVE_DTYPE_F32) {
         hipLaunchKernelGGL(
-            k_vspark_gather_f32, grid, dim3(256), 0, stream,
+            k_popsieve_gather_f32, grid, dim3(256), 0, stream,
             (const float *)d_W, d_X, d_cand_ids, V, K, M, d_cand_scores);
     } else {
-        return VSPARK_ERR_UNSUPPORTED;
+        return POPSIEVE_ERR_UNSUPPORTED;
     }
 
     hipLaunchKernelGGL(
-        k_vspark_stage2_topk, dim3((uint32_t)N), dim3(256), 0, stream,
+        k_popsieve_stage2_topk, dim3((uint32_t)N), dim3(256), 0, stream,
         d_cand_scores, d_cand_ids, V, M, k_max, d_out_logits, d_out_ids);
 
-    return (hipGetLastError() == hipSuccess) ? VSPARK_OK : VSPARK_ERR_INVALID_ARG;
+    return (hipGetLastError() == hipSuccess) ? POPSIEVE_OK : POPSIEVE_ERR_INVALID_ARG;
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""VSpark Literature Baselines & Fast Walsh-Hadamard Rotation Evaluator.
+"""PopSieve Literature Baselines & Fast Walsh-Hadamard Rotation Evaluator.
 
-Compares VSpark (unrotated & Hadamard-rotated 1b/2b) on real pre-LM-head activations against:
+Compares PopSieve (unrotated & Hadamard-rotated 1b/2b) on real pre-LM-head activations against:
   1. Fast Walsh-Hadamard Rotation (RaBitQ / QJL style): 1b & 2b rotated vs unrotated
   2. Byte-matched Low-Rank Stage-1 (SpecVocab / SVD-Softmax / HiRE-LR style, FP16 factors)
   3. Cluster-Centroid Routing (vLLM Hierarchical LM Head style, k-means over LM-head rows)
@@ -24,13 +24,13 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
-from vspark_analyze import _compute_recalls  # noqa: E402
-from vspark_io import LoadedHead, load_lm_head  # noqa: E402
-from vspark_lib import VSparkLib, _VSparkConfig, _VSparkIndex, _VSparkTensor, VSPARK_DTYPE_F32  # noqa: E402
+from popsieve_analyze import _compute_recalls  # noqa: E402
+from popsieve_io import LoadedHead, load_lm_head  # noqa: E402
+from popsieve_lib import PopSieveLib, _PopSieveConfig, _PopSieveIndex, _PopSieveTensor, POPSIEVE_DTYPE_F32  # noqa: E402
 
 
 def _load_fast_ops():
-    p = os.environ.get("VSPARK_FAST_OPS")
+    p = os.environ.get("POPSIEVE_FAST_OPS")
     if not p or not Path(p).exists():
         return None
     lib = ctypes.CDLL(p)
@@ -140,7 +140,7 @@ class OrthogonalHadamard:
         return out
 
 
-def _dequant_full_head_f32(lib: VSparkLib, head: LoadedHead, chunk: int = 16384) -> np.ndarray:
+def _dequant_full_head_f32(lib: PopSieveLib, head: LoadedHead, chunk: int = 16384) -> np.ndarray:
     W = np.empty((head.V, head.K), dtype=np.float32)
     for r0 in range(0, head.V, chunk):
         r1 = min(r0 + chunk, head.V)
@@ -149,14 +149,14 @@ def _dequant_full_head_f32(lib: VSparkLib, head: LoadedHead, chunk: int = 16384)
     return W
 
 
-def _build_index_from_f32(lib: VSparkLib, W_f32: np.ndarray, weight_bits: int):
-    from vspark_lib import IndexHandle
+def _build_index_from_f32(lib: PopSieveLib, W_f32: np.ndarray, weight_bits: int):
+    from popsieve_lib import IndexHandle
     W_c = np.ascontiguousarray(W_f32, dtype=np.float32)
     V, K = W_c.shape
-    t_w = _VSparkTensor(ctypes.c_void_p(int(W_c.ctypes.data)), VSPARK_DTYPE_F32, V, K, 0)
-    cfg = _VSparkConfig(weight_bits=weight_bits, tile_rows=256, v_limit=0, two_bit_tau_ratio=1.2302)
-    c_idx = _VSparkIndex()
-    rc = lib._cdll.vspark_build_index(ctypes.byref(t_w), ctypes.byref(cfg), ctypes.byref(c_idx))
+    t_w = _PopSieveTensor(ctypes.c_void_p(int(W_c.ctypes.data)), POPSIEVE_DTYPE_F32, V, K, 0)
+    cfg = _PopSieveConfig(weight_bits=weight_bits, tile_rows=256, v_limit=0, two_bit_tau_ratio=1.2302)
+    c_idx = _PopSieveIndex()
+    rc = lib._cdll.popsieve_build_index(ctypes.byref(t_w), ctypes.byref(cfg), ctypes.byref(c_idx))
     lib._check(rc, "build_index(f32)")
     return IndexHandle(lib, c_idx)
 
@@ -216,7 +216,7 @@ def eval_low_rank_svd(
         B_r = Vr[:, :r].astype(np.float16).astype(np.float32)
         X_proj = _matmul_nt(X, B_r.T)  # [N, r]
         scores = _matmul_nt(X_proj, A_r)  # [N, V]
-        # Global top-m_eff selection (stronger than VSpark's lock-free per-wave top-2)
+        # Global top-m_eff selection (stronger than PopSieve's lock-free per-wave top-2)
         if m_eff == 0:
             top_m = np.empty((X.shape[0], 0), dtype=np.int32)
         elif m_eff >= V:
@@ -411,7 +411,7 @@ def eval_static_vocab_pruning(
 
 
 def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_values: Sequence[int]) -> Dict:
-    lib = VSparkLib()
+    lib = PopSieveLib()
     X = np.load(act_path).astype(np.float32)
     N = X.shape[0]
     k_max = max(k_values)
@@ -431,7 +431,7 @@ def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_valu
         W_f32 = _dequant_full_head_f32(lib, head)
         print(f"Dequantized W to F32 in {time.perf_counter() - t_dq:.2f}s")
 
-        # 1. Fast Walsh-Hadamard Rotation stats & VSpark unrotated vs rotated
+        # 1. Fast Walsh-Hadamard Rotation stats & PopSieve unrotated vs rotated
         rot = OrthogonalHadamard(K, seed=1337)
         t_rot = time.perf_counter()
         W_rot = rot.apply(W_f32)
@@ -450,7 +450,7 @@ def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_valu
         out_rot = np.median(np.max(np.abs(X_rot), axis=1) / np.maximum(rms_rot, 1e-8))
         print(f"Hadamard rotation (block={rot.block}, 2-round={rot.two_round}) in {dt_rot:.2f}s | X median max/rms: {out_orig:.2f}x -> {out_rot:.2f}x")
 
-        vspark_rows = []
+        popsieve_rows = []
         row_bytes = head.head_bytes / float(V)
         mib = 1024.0 * 1024.0
 
@@ -464,25 +464,25 @@ def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_valu
             half_w = n_words // 2
             M_std = min(2 * i1_orig.n_waves, V)
 
-            vs_cfgs = [
-                ("VSpark 1b/3b@3s full (unrot)",          i1_orig, X,     3, 3.0, "full",      0),
-                ("VSpark 1b/4b@6s full (unrot)",          i1_orig, X,     4, 6.0, "full",      0),
-                ("VSpark-Hadamard 1b/3b@3s full (rot)",   i1_rot,  X_rot, 3, 3.0, "full",      0),
-                ("VSpark-Hadamard 1b/4b@4s full (rot)",   i1_rot,  X_rot, 4, 4.0, "full",      0),
-                ("VSpark 1b/3b@3s 50% dyn_x (unrot)",     i1_orig, X,     3, 3.0, "dynamic_x", half_w),
-                ("VSpark-Hadamard 1b/3b@3s 50% dyn_x",    i1_rot,  X_rot, 3, 3.0, "dynamic_x", half_w),
-                ("VSpark 2b/4b@6s 50% dyn_x (unrot)",     i2_orig, X,     4, 6.0, "dynamic_x", half_w),
-                ("VSpark 2b/4b@6s full (unrot)",          i2_orig, X,     4, 6.0, "full",      0),
-                ("VSpark-Hadamard 2b/3b@3s full (rot)",   i2_rot,  X_rot, 3, 3.0, "full",      0),
-                ("VSpark-Hadamard 2b/4b@4s full (rot)",   i2_rot,  X_rot, 4, 4.0, "full",      0),
+            ps_cfgs = [
+                ("PopSieve 1b/3b@3s full (unrot)",          i1_orig, X,     3, 3.0, "full",      0),
+                ("PopSieve 1b/4b@6s full (unrot)",          i1_orig, X,     4, 6.0, "full",      0),
+                ("PopSieve-Hadamard 1b/3b@3s full (rot)",   i1_rot,  X_rot, 3, 3.0, "full",      0),
+                ("PopSieve-Hadamard 1b/4b@4s full (rot)",   i1_rot,  X_rot, 4, 4.0, "full",      0),
+                ("PopSieve 1b/3b@3s 50% dyn_x (unrot)",     i1_orig, X,     3, 3.0, "dynamic_x", half_w),
+                ("PopSieve-Hadamard 1b/3b@3s 50% dyn_x",    i1_rot,  X_rot, 3, 3.0, "dynamic_x", half_w),
+                ("PopSieve 2b/4b@6s 50% dyn_x (unrot)",     i2_orig, X,     4, 6.0, "dynamic_x", half_w),
+                ("PopSieve 2b/4b@6s full (unrot)",          i2_orig, X,     4, 6.0, "full",      0),
+                ("PopSieve-Hadamard 2b/3b@3s full (rot)",   i2_rot,  X_rot, 3, 3.0, "full",      0),
+                ("PopSieve-Hadamard 2b/4b@4s full (rot)",   i2_rot,  X_rot, 4, 4.0, "full",      0),
             ]
-            for name, idx, Xin, ab, sig, emode, mw in vs_cfgs:
+            for name, idx, Xin, ab, sig, emode, mw in ps_cfgs:
                 cids = lib.shortlist(idx, Xin, act_bits=ab, r_per_wave=2, max_words=mw, energy_mode=emode, clip_sigma=sig)
                 rec = _compute_recalls(cids, ref_ids, k_values)
                 aw = n_words if (emode == "full" or mw == 0) else mw
                 s1_b = (aw + 1) * idx.V_pad * 4 * (2 if idx.weight_bits == 2 else 1)
                 s2_b = M_std * row_bytes
-                vspark_rows.append({
+                popsieve_rows.append({
                     "method": name,
                     "candidates_m": M_std,
                     "stage1_mib": round(s1_b / mib, 2),
@@ -504,7 +504,7 @@ def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_valu
         r_2b = K // 8
         svd_rows = eval_low_rank_svd(W_f32, X, ref_ids, k_values, [r_half, r_1b, r_2b], M_std, head.head_bytes)
 
-        # 3. Cluster-Centroid Routing (vLLM Hierarchical LM Head): candidate-matched (~M) AND byte-matched (~1b VSpark bytes)
+        # 3. Cluster-Centroid Routing (vLLM Hierarchical LM Head): candidate-matched (~M) AND byte-matched (~1b PopSieve bytes)
         m_byte_matched = int(s1_1b_bytes / row_bytes)
         cluster_rows = eval_cluster_routing(
             W_f32, X, ref_ids, k_values, n_clusters=512,
@@ -523,7 +523,7 @@ def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_valu
         k_hdr = " | ".join(f"R@{k:<2d}" for k in k_values)
         print(f"| Method                                 | Step MiB | Head BW | {k_hdr} |")
         print(f"| -------------------------------------- | -------: | ------: | " + " | ".join("-----:" for _ in k_values) + " |")
-        for group in (vspark_rows, svd_rows, cluster_rows, static_rows):
+        for group in (popsieve_rows, svd_rows, cluster_rows, static_rows):
             for r in group:
                 kc = " | ".join(f"{100.0 * r['recalls'][k]:5.1f}%" for k in k_values)
                 print(f"| {r['method']:<38s} | {r['total_step_mib']:8.1f} | {r['head_bw_speedup']:6.2f}x | {kc} |")
@@ -544,7 +544,7 @@ def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_valu
                 "w_kurtosis_orig": w_kurt_orig,
                 "w_kurtosis_rot": w_kurt_rot,
             },
-            "vspark": vspark_rows,
+            "popsieve": popsieve_rows,
             "low_rank_svd": svd_rows,
             "cluster_routing": cluster_rows,
             "static_pruning": static_rows,
@@ -557,7 +557,7 @@ def run_study(model_path: Path, act_path: Path, out_json: Optional[Path], k_valu
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="VSpark Hadamard & literature baselines study")
+    ap = argparse.ArgumentParser(description="PopSieve Hadamard & literature baselines study")
     ap.add_argument("model", type=Path)
     ap.add_argument("--activations", type=Path, required=True)
     ap.add_argument("--k", type=int, nargs="+", default=[1, 10, 16, 40])

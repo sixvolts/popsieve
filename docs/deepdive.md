@@ -1,10 +1,10 @@
-# VSpark Technical Deep Dive
+# PopSieve Technical Deep Dive
 
-This document details the mathematical formulation, memory layout, algorithmic extensions, hardware mappings, exact-fallback invariants, and planned experiment matrix behind **VSpark**.
+This document details the mathematical formulation, memory layout, algorithmic extensions, hardware mappings, exact-fallback invariants, and planned experiment matrix behind **PopSieve**.
 
-![VSpark Two-Stage Architecture](assets/vspark-architecture.png)
+![PopSieve Two-Stage Architecture](assets/popsieve-architecture.png)
 
-> **Prototype vs. Generalized Design:** Sections 2–6 describe the generalized VSpark architecture alongside exact details from our initial `llama.cpp` AMD HIP prototype. Currently, the prototype implements `Q4_K`/`Q6_K`/`Q8_0` base heads (`K <= 8192`, `V >= 32768`), `BF16`/`F16`/`Q8_0` DSpark Markov heads (`R <= 1024`), `F32` activations, fused Stage-2 `F32` bias, and post-gather `logit_scale`/`softcap`. The standalone VSpark specification generalizes this to `FP16`/`BF16`/`FP8` base heads, `F16` activations, fused epilogues, and automatic 1-bit vs. 2-bit weight sketch selection.
+> **Prototype vs. Generalized Design:** Sections 2–6 describe the generalized PopSieve architecture alongside exact details from our initial `llama.cpp` AMD HIP prototype. Currently, the prototype implements `Q4_K`/`Q6_K`/`Q8_0` base heads (`K <= 8192`, `V >= 32768`), `BF16`/`F16`/`Q8_0` DSpark Markov heads (`R <= 1024`), `F32` activations, fused Stage-2 `F32` bias, and post-gather `logit_scale`/`softcap`. The standalone PopSieve specification generalizes this to `FP16`/`BF16`/`FP8` base heads, `F16` activations, fused epilogues, and automatic 1-bit vs. 2-bit weight sketch selection.
 
 ---
 
@@ -25,9 +25,9 @@ When dynamic activation-energy plane skipping streams $K_{\text{eff}} = 2560$ di
 
 ### 1.2 Lineage: Comparison to `gufo-org/gufo`'s Original 1-Bit Shortlist
 
-VSpark builds directly on the load-time 1-bit sign shortlist + exact Stage-2 rerank concept pioneered in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) (`SignScoresChunkTopKernel` + `Q8GatherLogits` for NemoChonk-Nano, `nemochonk_mega_batch.hip` multi-row reuse, and the Inkling 2 Mini 2-bit sketch findings). It generalizes that foundation along five axes:
+PopSieve builds directly on the load-time 1-bit sign shortlist + exact Stage-2 rerank concept pioneered in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) (`SignScoresChunkTopKernel` + `Q8GatherLogits` for NemoChonk-Nano, `nemochonk_mega_batch.hip` multi-row reuse, and the Inkling 2 Mini 2-bit sketch findings). It generalizes that foundation along five axes:
 
-| Axis | Original `gufo` Concept | VSpark |
+| Axis | Original `gufo` Concept | PopSieve |
 | --- | --- | --- |
 | **Stage-1 scoring primitive** | 1-bit weights × FP16 activations via **shared-memory nibble LUTs** | 1-bit (or 2-bit) weights × **3-bit symmetric odd bit-sliced activations** via pure integer **`XOR + POPCNT`** |
 | **Dimension skipping** | **Static at load time:** permanently drops the lowest-energy 50% of weight columns (`kSignDims = 1536` of `3072`) | **Dynamic per micro-batch:** stores all words word-major (`[n_words + 1, V_pad]`) and streams only the top-$w_{\max}$ activation-energy words at runtime |
@@ -35,7 +35,7 @@ VSpark builds directly on the load-time 1-bit sign shortlist + exact Stage-2 rer
 | **Memory layout & diversity** | Contiguous chunks + adjacent-pair 8-byte loads | **Wave-interleaved** (`slot = wave * 256 + local`) for coalesced 128-bit loads *and* stratified BPE token diversity across waves with no global sort |
 | **Scope & head types** | NemoChonk `Q8_0`/`Q6_K` draft head in HIP | Format-, engine-, and hardware-portable; adds **joint 1b+2b additive heads** (DSpark Markov delta), mixed per-row `top_k`, and automatic exact fallback |
 
-**Tradeoff:** Retaining all sign words plus `alpha_v` uses ~2x the index memory of a static 50%-pruned sign table (e.g., ~100 MiB vs. ~50 MiB for `V=256k, K=3072`), in exchange for following non-stationary activation spikes dynamically and widening $K_{\text{eff}}$ on the fly for larger `top_k` requests without rebuilding the index. Static column pruning can still be enabled when VRAM is strictly constrained (and is included as an ablation mode in the VSpark analyzer).
+**Tradeoff:** Retaining all sign words plus `alpha_v` uses ~2x the index memory of a static 50%-pruned sign table (e.g., ~100 MiB vs. ~50 MiB for `V=256k, K=3072`), in exchange for following non-stationary activation spikes dynamically and widening $K_{\text{eff}}$ on the fly for larger `top_k` requests without rebuilding the index. Static column pruning can still be enabled when VRAM is strictly constrained (and is included as an ablation mode in the PopSieve analyzer).
 
 ---
 
@@ -43,7 +43,7 @@ VSpark builds directly on the load-time 1-bit sign shortlist + exact Stage-2 rer
 
 ### 2.1 Load-Time 1-Bit Weight Index
 
-Given an unmodified LM head $W \in \mathbb{R}^{V \times K}$ (stored in any floating-point or block-quantized format), VSpark constructs two load-time arrays with zero training:
+Given an unmodified LM head $W \in \mathbb{R}^{V \times K}$ (stored in any floating-point or block-quantized format), PopSieve constructs two load-time arrays with zero training:
 
 1. **Binary sign matrix** $S \in \{-1, +1\}^{V \times K}$, packed 32 dims per `uint32_t` word:
 
@@ -69,7 +69,7 @@ Under the standard XNOR-Net / binary-sketch approximation $\hat{W}_{v,j} = \alph
 
 Earlier 1-bit shortlist prototypes used small lookup tables (e.g., 4-bit nibble FP16 LUTs in shared memory) to accumulate $\sum_j S_{v,j} x_j$. On modern GPUs, LUT gathers suffer from shared-memory bank conflicts, register pressure, and non-trivial setup overhead per row.
 
-VSpark replaces LUTs with **symmetric odd $b$-bit bit-sliced quantization** of $x$ (default $b = 3$, configurable $b \in \{1, 2, 3, 4\}$):
+PopSieve replaces LUTs with **symmetric odd $b$-bit bit-sliced quantization** of $x$ (default $b = 3$, configurable $b \in \{1, 2, 3, 4\}$):
 
 1. Compute the activation RMS and clip threshold:
 
@@ -107,7 +107,7 @@ VSpark replaces LUTs with **symmetric odd $b$-bit bit-sliced quantization** of $
    Notice that the centering constant $-(2^b - 1) K_{\text{eff}}$ **must be subtracted before multiplying by $\alpha_v$** because $\alpha_v$ varies per row; keeping the exact centered integer accumulator $\text{acc}_v$ preserves unbiased score calibration across rows of different norms.
 
 4. **Calibrated approximate logit (for joint additive scoring):**
-   When calibrated approximate logits are required (e.g., to combine with an additive head in Section 4.1), VSpark evaluates all planes ($K_{\text{eff}} = K$, no plane skipping so logit magnitude stays unbiased) and multiplies by the activation bin half-width $\Delta_x = c / 2^b$:
+   When calibrated approximate logits are required (e.g., to combine with an additive head in Section 4.1), PopSieve evaluates all planes ($K_{\text{eff}} = K$, no plane skipping so logit magnitude stays unbiased) and multiplies by the activation bin half-width $\Delta_x = c / 2^b$:
 
    ```math
    \Delta_x = \frac{c}{2^b}, \qquad \hat{z}_v = \alpha_v \cdot \Delta_x \cdot \text{acc}_v
@@ -145,7 +145,7 @@ And stored **word-major** in a single contiguous `uint32_t` array of row-major s
 
 Earlier 1-bit shortlist designs ranked columns statically at load time by weight energy ($\sum_v W_{v,j}^2$) and permanently dropped half the columns. Because transformer hidden states are non-stationary across tokens and domains, a channel with modest average weight variance can carry a large activation spike on a given token.
 
-VSpark instead ranks **32-dim activation words dynamically per micro-batch** (chunked up to $N_{\text{chunk}} = 8$ queries so active words remain tailored to each micro-batch):
+PopSieve instead ranks **32-dim activation words dynamically per micro-batch** (chunked up to $N_{\text{chunk}} = 8$ queries so active words remain tailored to each micro-batch):
 
 1. Compute **per-row normalized** word energy so no single high-norm query dominates selection:
 
@@ -175,7 +175,7 @@ z^{(t)} = \underbrace{W_{\text{out}} x^{(t)}}_{\text{base logits (once per block
 
 Because $M_2 h^{(t)}$ shifts token rankings substantially between Markov steps, shortlisting on $W_{\text{out}} x^{(t)}$ alone yields poor recall.
 
-VSpark solves this with **joint bitwise scoring**:
+PopSieve solves this with **joint bitwise scoring**:
 1. **Base pass (once per block):** Run calibrated Stage 1 on `W_out` (all words active, $K_{\text{eff}} = K$) to emit calibrated `FP16` approximate base logits $\hat{z}_{\text{base}}^{(t)}[s]$ in wave-interleaved slot order.
 2. **Load-time 2-bit Markov table:** Pack `M_2` (rank $R \ll K$, e.g. $R = 256\text{--}512$, prototype up to $R = 1024$) into a **2-bit symmetric odd** $\{-3, -1, +1, +3\}$ sign ($S$) + high-magnitude ($H$) table aligned to the **exact same** `V_pad` interleaved slot order. With threshold $\tau_v = 1.23 \cdot \frac{1}{R}\sum_{j=0}^{R-1} |M_2[v,j]|$ (the Gaussian Lloyd-Max ratio $0.9816 / \sqrt{2/\pi} \approx 1.2302$), let $\text{hi\_cnt}_v = |\{j : |M_2[v,j]| > \tau_v\}|$ and use the **L1-norm-preserving** per-row scale:
 
@@ -216,15 +216,15 @@ Stage 2 takes `CandidateIDs[N, M]` (`M ~ 1,000–2,000`) and evaluates exact inn
 
 ### 5.2 Exactness & Automatic Fallback Rules
 
-VSpark must **never** silently alter semantics when full-vocabulary logits are required. An engine integration should gate VSpark on all of the following:
+PopSieve must **never** silently alter semantics when full-vocabulary logits are required. An engine integration should gate PopSieve on all of the following:
 
-1. **Sampler eligibility (active rows only):** Every *active* output row in the batch must be either greedy (`k = 1`) or pure `top_k` with $1 \le k \le k_{\text{cap}}$ (e.g., $k_{\text{cap}} = 64$). Idle slots must **not** disable VSpark for active slots.
+1. **Sampler eligibility (active rows only):** Every *active* output row in the batch must be either greedy (`k = 1`) or pure `top_k` with $1 \le k \le k_{\text{cap}}$ (e.g., $k_{\text{cap}} = 64$). Idle slots must **not** disable PopSieve for active slots.
 2. **No full-vocabulary post-processors:** Automatically fall back to the full LM head if any active row requests:
    - Probability-truncating samplers requiring full-vocab softmax (`top_p`, `min_p`, `typical_p`, `xtc`, `mirostat`, `top_n_sigma`),
    - Token-level logprobs (`n_probs > 0`) or raw full-vocab logits (`want_raw_logits`),
    - Full-vocab logit biases, repeat/DRY penalties, or constrained grammars applied before top-$k$.
 3. **No unindexed dynamic weight adapters:** Automatically fall back if dynamic LoRA adapters, Hadamard transforms, or unabsorbed external weight scales apply to `W` (unless folded into the index).
-4. **Zero-output catch-up batches:** When a speculative draft catch-up batch requests `0` output logits, skip **both** the full LM head and VSpark entirely.
+4. **Zero-output catch-up batches:** When a speculative draft catch-up batch requests `0` output logits, skip **both** the full LM head and PopSieve entirely.
 
 ---
 
@@ -243,43 +243,43 @@ VSpark must **never** silently alter semantics when full-vocabulary logits are r
 
 ### 6.2 Minimal Engine Integration Contract
 
-To make VSpark easy to drop into `llama.cpp`, `gufo`, `vLLM`, `SGLang`, `MLX`, or custom engines, the standalone C99 library (`include/vspark.h`) exposes a minimal 4-operation interface (`vspark_index` stores `V`, `V_limit`, `V_pad`, `K`, `weight_bits`, and `tile_rows` metadata):
+To make PopSieve easy to drop into `llama.cpp`, `gufo`, `vLLM`, `SGLang`, `MLX`, or custom engines, the standalone C99 library (`include/popsieve.h`) exposes a minimal 4-operation interface (`popsieve_index` stores `V`, `V_limit`, `V_pad`, `K`, `weight_bits`, and `tile_rows` metadata):
 
 ```c
 // 1. Load-time index build (1-bit or 2-bit weight sketch from F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/Q8_K)
-vspark_status vspark_build_index(
-    const vspark_tensor * W,          // [V, K] original weights
-    const vspark_config * cfg,        // weight_bits (1|2), tile_rows (256), v_limit, two_bit_tau_ratio
-    vspark_index        * out_index); // wave-interleaved [n_words + 1, V_pad] table + row scales
+popsieve_status popsieve_build_index(
+    const popsieve_tensor * W,          // [V, K] original weights
+    const popsieve_config * cfg,        // weight_bits (1|2), tile_rows (256), v_limit, two_bit_tau_ratio
+    popsieve_index        * out_index); // wave-interleaved [n_words + 1, V_pad] table + row scales
 
 // 2. Stage 1: Bit-sliced XOR+POPCNT shortlist
-vspark_status vspark_shortlist(
-    const vspark_index            * index,
-    const vspark_tensor           * X,       // [N, K] F32/F16/BF16 activations
-    const vspark_shortlist_params * params,  // act_bits (3), r_per_wave (2), max_words, energy_mode, ...
-    vspark_tensor                 * out_ids, // [N, M] I32 candidate token IDs
+popsieve_status popsieve_shortlist(
+    const popsieve_index            * index,
+    const popsieve_tensor           * X,       // [N, K] F32/F16/BF16 activations
+    const popsieve_shortlist_params * params,  // act_bits (3), r_per_wave (2), max_words, energy_mode, ...
+    popsieve_tensor                 * out_ids, // [N, M] I32 candidate token IDs
     void                          * stream);
 
 // 3. Stage 2: Exact gather-GEMV rerank + per-row top-k
-vspark_status vspark_gather_rerank(
-    const vspark_tensor * W,          // unmodified original weights
-    const vspark_tensor * X,          // [N, K] activations
-    const vspark_tensor * cand_ids,   // [N, M] I32 candidates from Stage 1
+popsieve_status popsieve_gather_rerank(
+    const popsieve_tensor * W,          // unmodified original weights
+    const popsieve_tensor * X,          // [N, K] activations
+    const popsieve_tensor * cand_ids,   // [N, M] I32 candidates from Stage 1
     const int32_t       * row_k,      // [N] optional per-row requested k_n (1 <= k_n <= k_max)
     int32_t               k_max,      // output column width (= max_n row_k[n])
-    const vspark_epilog * epilog,     // optional logit_scale, softcap, bias
-    vspark_tensor       * out_logits, // [N, k_max] F32 exact sorted logits
-    vspark_tensor       * out_ids,    // [N, k_max] I32 exact sorted token IDs
+    const popsieve_epilog * epilog,     // optional logit_scale, softcap, bias
+    popsieve_tensor       * out_logits, // [N, k_max] F32 exact sorted logits
+    popsieve_tensor       * out_ids,    // [N, k_max] I32 exact sorted token IDs
     void                * stream);
 
 // 4. Optional: Joint additive head shortlist (DSpark / residual Markov heads)
-vspark_status vspark_joint_shortlist(
-    const vspark_tensor           * approx_base, // [N, V_pad] F16/F32 calibrated base scores (K_eff == K)
-    const vspark_index            * delta_index, // 1b/2b sign+mag table + hi_cnt + scales (aligned to V_pad)
-    const vspark_tensor           * H,           // [N, R] F32/F16/BF16 residual head input
+popsieve_status popsieve_joint_shortlist(
+    const popsieve_tensor           * approx_base, // [N, V_pad] F16/F32 calibrated base scores (K_eff == K)
+    const popsieve_index            * delta_index, // 1b/2b sign+mag table + hi_cnt + scales (aligned to V_pad)
+    const popsieve_tensor           * H,           // [N, R] F32/F16/BF16 residual head input
     const float                   * bias_perm,   // [V_pad] optional pre-permuted F32 bias
-    const vspark_shortlist_params * params,      // act_bits, r_per_wave, max_words, energy_mode, ...
-    vspark_tensor                 * out_ids,     // [N, M] I32 candidate token IDs
+    const popsieve_shortlist_params * params,      // act_bits, r_per_wave, max_words, energy_mode, ...
+    popsieve_tensor                 * out_ids,     // [N, M] I32 candidate token IDs
     void                          * stream);
 ```
 
@@ -289,9 +289,9 @@ vspark_status vspark_joint_shortlist(
 
 Measured on AMD Radeon Pro V620 (`gfx1030`, 32 GB GDDR6, 512 GB/s) and verified for parity on AMD Instinct MI50 (`gfx906`, 32 GB HBM2, 1024 GB/s) in `llama.cpp`:
 
-### Full LM Head vs. VSpark (Direct Head-to-Head)
+### Full LM Head vs. PopSieve (Direct Head-to-Head)
 
-| Model & Head | Quant / Dims | Mode | Full LM Head | VSpark | Gain / Notes |
+| Model & Head | Quant / Dims | Mode | Full LM Head | PopSieve | Gain / Notes |
 | --- | --- | --- | ---: | ---: | --- |
 | Inkling-2-Mini + DSpark | `Q8_0` head + `BF16` Markov | Draft round (`n_max=7`) | 5.40 ms | **2.82 ms** | **1.92x**, identical 85/245 accepted |
 | Inkling-2-Mini + DSpark | `Q8_0` head + `BF16` Markov | Draft round (`n_max=3`) | 3.63 ms | **2.02 ms** | **1.80x**, identical 51/105 accepted |
@@ -299,27 +299,27 @@ Measured on AMD Radeon Pro V620 (`gfx1030`, 32 GB GDDR6, 512 GB/s) and verified 
 | Inkling-2-Mini + DSpark | `llama-server` (`np=8`) | Prose / Code / JSON | 141.6 / 142.6 / 150.0 t/s | **148.7 / 143.7 / 163.5 t/s** | **+5.0% / +0.8% / +9.0%** |
 | Muse-Glimmer-1.5-30B + DFlash2 | `Q4_K`, `K=6656`, `n_max=5` | `llama-server` (`np=1`/`8`) | Full head | **up to 184.6 t/s** *(JSON `np=8`)* | **+1.5% to +4.8%** across prose/code/JSON |
 
-### MTP Progression: Full LM Head → v1 FP16-LUT Shortlist → v2 Bit-Sliced 3-Bit VSpark
+### MTP Progression: Full LM Head → v1 FP16-LUT Shortlist → v2 Bit-Sliced 3-Bit PopSieve
 
-| Model & Head | Metric | Full LM Head¹ | v1 FP16-LUT Shortlist² | v2 3-Bit VSpark² | Total vs. Full / v2 vs. v1 |
+| Model & Head | Metric | Full LM Head¹ | v1 FP16-LUT Shortlist² | v2 3-Bit PopSieve² | Total vs. Full / v2 vs. v1 |
 | --- | --- | ---: | ---: | ---: | --- |
 | Qwen4-35B-A3B + MTP (`V=248k`) | MTP step (`N=1` / `N=8`) | 1.72 / 2.83 ms | 867 / 1535 us | **687 / 1272 us** | **~2.50x / ~2.22x** *(1.26x / 1.21x vs. v1)* |
 | Qwen3.8-27B + MTP (`V=248k`) | MTP step (`N=1` / `N=8`) | 3.11 / 4.10 ms | 1345 / 2442 us | **1161 / 1538 us** | **~2.68x / ~2.67x** *(1.16x / 1.59x vs. v1)* |
 
 *¹ Full LM-head MTP baselines are from the initial v1 shortlist commit (`193ba2798`, where Qwen4 `N=8` v1 LUT measured 1.65 ms vs. 1535 us in `5584ed072`); head-to-head re-runs in a single harness will live in `benchmarks/`.*
-*² Measured side-by-side in commit `5584ed072`. In the same commit, enabling `kv_unified` multi-sequence catch-up batching alongside v2 3-bit VSpark reduced unequal `np=8` catch-up latency from 3296 → 1597 us (Qwen4, 2.06x) and 9134 → 3532 us (Qwen3.8, 2.59x).*
+*² Measured side-by-side in commit `5584ed072`. In the same commit, enabling `kv_unified` multi-sequence catch-up batching alongside v2 3-bit PopSieve reduced unequal `np=8` catch-up latency from 3296 → 1597 us (Qwen4, 2.06x) and 9134 → 3532 us (Qwen3.8, 2.59x).*
 
 ---
 
 ## 8. Cross-Model Experiment Matrix
 
-To systematically answer **"which models and hardware regimes does VSpark help most?"**, the repository will run an offline simulator + live benchmark sweep across four axes:
+To systematically answer **"which models and hardware regimes does PopSieve help most?"**, the repository will run an offline simulator + live benchmark sweep across four axes:
 
 ### Axis 1: Model Archetypes
 1. **Speculative draft heads:** 1-layer MTP (Qwen3.5/3.8, Qwen4, DeepSeek), block-diffusion DFlash1/DFlash2 (Gemma 4, Muse-Glimmer), Markov-head DSpark (Inkling 2, Gemma 4), Eagle3, small standalone draft models.
 2. **Ultra-sparse MoEs:** High $V \cdot K / \text{active\_body\_bytes}$ ratio (e.g., 26B–100B total / 2B–4B active with 250k vocab) for direct target decoding under greedy / pure top-$k$.
 3. **Compact dense models (0.5B–8B) with 128k–262k vocab:** Where the LM head alone is 20–45% of model weights (e.g., Qwen3.5-0.8B, Gemma4-E4B, Llama-3.2-1B/3B).
-4. **Large dense target models (27B–70B):** Expected small standalone gain (body dominates), serving as the lower-bound control group where VSpark should focus on speculative drafters rather than the target head.
+4. **Large dense target models (27B–70B):** Expected small standalone gain (body dominates), serving as the lower-bound control group where PopSieve should focus on speculative drafters rather than the target head.
 
 ### Axis 2: Bit-Budget & Energy Ablations
 - Weight sketch precision: `1-bit` sign vs. `2-bit` `{-3, -1, +1, +3}`.
