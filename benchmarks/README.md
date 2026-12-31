@@ -120,6 +120,53 @@ All backends verified **100% bit-exact** against the C99 reference `libvspark` a
 
 ---
 
+## 5. Fast Walsh-Hadamard Rotation & Byte-Matched Literature Baselines
+
+Using the exact same real pre-LM-head activations (`inkling2_hidden.npy` `N=321`, `qwen4_hidden.npy` `N=302`), [`python/vspark_baselines.py`](../python/vspark_baselines.py) tests two questions from our literature review:
+1. **Does an exact orthogonal Walsh-Hadamard rotation (`Q^T Q = I`, à la RaBitQ / QJL) let rotated 1-bit beat unrotated 2-bit?**
+   - **Yes — decisively.** Rotating `W` once at load time and `x` on the fly (only $O(K \log K)$, ~2 µs on GPU; Stage 2 still uses unmodified `W` and `x`) collapses real activation outlier ratios from **10.72× → 3.62×** (Inkling-2-Mini, 2-round `256`-block FWHT) and **12.11× → 3.54×** (Qwen4-35B-A3B, full `2048`-dim FWHT).
+   - On Inkling-2-Mini, **Hadamard-rotated 1-bit (`59.7 MiB`)** jumps from `90.3% → 99.6% R@16` and `85.3% → 98.5% R@40` — **beating unrotated 2-bit full (`115.7 MiB`, `97.5% R@16 / 95.9% R@40`) at half the memory and half the bandwidth**.
+   - On Qwen4-35B-A3B, **Hadamard-rotated 1-bit (`64.7 MiB`)** reaches **`100.0% R@1 / 99.7% R@16 / 99.2% R@40`**. At 50% channel skipping (`34.4 MiB`), unrotated `dynamic_x` beats rotated `dynamic_x` (`95.6%` vs `94.1% R@16`) because rotation flattens channel energy skew — confirming the theoretical tradeoff between rotation (best at full `K`) and dynamic plane skipping (best when streaming a sub-50% slice of very wide `K`). *(Note: on Inkling-2-Mini, where unrotated 1-bit suffers more from activation outliers, rotated 50% `dyn_x` still beats unrotated 50% `dyn_x` by +12.5 pp R@16: `93.7%` vs `81.2%`.)*
+2. **How does VSpark compare to byte-matched literature Stage-1 baselines?**
+   - At **~60–65 MiB/step** (identical Stage-1+2 bandwidth), Hadamard-rotated 1-bit VSpark beats **FP16 Low-Rank SVD** (*SpecVocab / SVD-Softmax / HiRE-LR*, rank `K/16`) by **+25.1–25.9 pp R@16**, beats **spherical $k$-means Cluster Routing** (*vLLM Hierarchical LM Head*, byte-matched ~24.5k–38.7k candidates) by **+5.5–7.2 pp R@16**, and beats **Static BPE-Prefix Pruning** (*VocabTrim / FR-Spec*, 32k–64k) while keeping 100% of the vocabulary lossless. *(Caveat: `Static-BPE-Prefix` approximates frequency pruning via `id < V_sub`; Inkling-2-Mini's flat 16k→64k curve suggests its token IDs are less strictly Zipf-ordered than Qwen4's, so a corpus-calibrated frequency table would likely lift Inkling-2's static baseline somewhat while still retaining a permanent OOV ceiling.)*
+
+### Inkling-2-Mini (`201k × 2,304`, `Q8_0` = 469.3 MiB, `N = 321` real tokens) — [`data/inkling2_baselines.json`](data/inkling2_baselines.json)
+| Method | Step MiB | Head BW | `R@1` | `R@10` | `R@16` | `R@40` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VSpark `1b/3b@3s` full *(unrot)* | 59.7 | 7.86x | 99.7% | 93.2% | 90.3% | 85.3% |
+| VSpark `1b/3b@3s` 50% `dyn_x` *(unrot)* | 32.1 | 14.63x | 99.1% | 85.9% | 81.2% | 71.9% |
+| VSpark `2b/4b@6s` 50% `dyn_x` *(unrot)* | 60.5 | 7.76x | 100.0% | 96.5% | 94.8% | 90.4% |
+| VSpark `2b/4b@6s` full *(unrot)* | 115.7 | 4.05x | 100.0% | 98.4% | 97.5% | 95.9% |
+| **VSpark-Hadamard `1b/3b@3s` full *(rot)*** | **59.7** | **7.86x** | **100.0%** | **99.7%** | **99.5%** | **98.1%** |
+| **VSpark-Hadamard `1b/4b@4s` full *(rot)*** | **59.7** | **7.86x** | **100.0%** | **99.8%** | **99.6%** | **98.5%** |
+| VSpark-Hadamard `1b/3b@3s` 50% `dyn_x` *(rot)* | 32.1 | 14.63x | 100.0% | 96.3% | 93.7% | 86.1% |
+| VSpark-Hadamard `2b/3b@3s` full *(rot)* | 115.7 | 4.05x | 100.0% | 100.0% | 100.0% | 99.9% |
+| SVD-FP16 *(SpecVocab/SVD-Softmax, `r=144`)* | 59.5 | 7.89x | 80.1% | 74.6% | 74.4% | 72.2% |
+| SVD-FP16 *(SpecVocab/SVD-Softmax, `r=288`)* | 115.4 | 4.07x | 83.8% | 78.8% | 79.1% | 76.8% |
+| Cluster-kMeans *(vLLM Hier., `C=512`, mean 2.0k cands)* | 6.8 | 68.56x | 78.8% | 70.4% | 68.3% | 64.8% |
+| Cluster-kMeans *(vLLM Hier., `C=512`, byte-matched 24.5k)* | 59.5 | 7.89x | 98.8% | 95.3% | 94.1% | 91.9% |
+| Static-BPE-Prefix *(VocabTrim/FR-Spec, `32k`)* | 76.5 | 6.13x | 62.3% | 42.0% | 38.6% | 33.4% |
+| Static-BPE-Prefix *(VocabTrim/FR-Spec, `64k`)* | 153.0 | 3.07x | 64.5% | 45.0% | 41.7% | 36.7% |
+
+### Qwen4-35B-A3B (`248k × 2,048`, `Q6_K` = 397.9 MiB, `N = 302` real tokens) — [`data/qwen4_baselines.json`](data/qwen4_baselines.json)
+| Method | Step MiB | Head BW | `R@1` | `R@10` | `R@16` | `R@40` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VSpark `1b/3b@3s` full *(unrot)* | 64.7 | 6.15x | 99.3% | 99.1% | 99.0% | 98.1% |
+| VSpark `1b/3b@3s` 50% `dyn_x` *(unrot)* | 34.4 | 11.58x | 98.7% | 96.7% | 95.6% | 91.4% |
+| VSpark `2b/4b@6s` full *(unrot)* | 126.3 | 3.15x | 100.0% | 99.8% | 99.7% | 99.6% |
+| **VSpark-Hadamard `1b/3b@3s` full *(rot)*** | **64.7** | **6.15x** | **100.0%** | **99.9%** | **99.7%** | **99.1%** |
+| **VSpark-Hadamard `1b/4b@4s` full *(rot)*** | **64.7** | **6.15x** | **100.0%** | **99.8%** | **99.7%** | **99.2%** |
+| VSpark-Hadamard `1b/3b@3s` 50% `dyn_x` *(rot)* | 34.4 | 11.58x | 98.0% | 95.6% | 94.1% | 88.9% |
+| VSpark-Hadamard `2b/3b@3s` full *(rot)* | 126.3 | 3.15x | 100.0% | 100.0% | 100.0% | 99.9% |
+| SVD-FP16 *(SpecVocab/SVD-Softmax, `r=128`)* | 64.2 | 6.19x | 82.1% | 76.4% | 73.8% | 68.1% |
+| SVD-FP16 *(SpecVocab/SVD-Softmax, `r=256`)* | 125.4 | 3.17x | 87.1% | 84.0% | 82.0% | 76.8% |
+| Cluster-kMeans *(vLLM Hier., `C=512`, mean 2.1k cands)* | 5.4 | 74.21x | 80.1% | 69.9% | 67.5% | 62.3% |
+| Cluster-kMeans *(vLLM Hier., `C=512`, byte-matched 38.7k)* | 64.0 | 6.22x | 95.7% | 93.5% | 92.5% | 89.4% |
+| Static-BPE-Prefix *(VocabTrim/FR-Spec, `32k`)* | 52.5 | 7.58x | 95.7% | 92.3% | 91.0% | 88.9% |
+| Static-BPE-Prefix *(VocabTrim/FR-Spec, `64k`)* | 105.0 | 3.79x | 98.7% | 97.3% | 96.9% | 95.8% |
+
+---
+
 ## Reproducing
 
 ```bash
@@ -128,8 +175,9 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/bench_cpu_simd
 
-# 2. Run offline model analyzer (pass --activations hidden.npy for real activations)
+# 2. Run offline model analyzer & Hadamard / literature baseline study
 python3 python/vspark_analyze.py /path/to/model.gguf --activations hidden.npy --json report.json
+python3 python/vspark_baselines.py /path/to/model.gguf --activations hidden.npy --json baselines.json
 
 # 3. Build & run standalone AMD HIP PoC (set ARCH=gfx1030, gfx906, gfx1100, gfx942, ...)
 make -C backends/hip ARCH=gfx1030 && ./backends/hip/bench_hip_gfx1030

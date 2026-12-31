@@ -15,6 +15,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from vspark_analyze import _discover_models, analyze_model  # noqa: E402
+from vspark_baselines import (                              # noqa: E402
+    OrthogonalHadamard,
+    _fwht_blocks_inplace,
+    eval_cluster_routing,
+    eval_low_rank_svd,
+    eval_static_vocab_pruning,
+)
 from vspark_io import load_lm_head                          # noqa: E402
 from vspark_lib import VSparkLib                            # noqa: E402
 
@@ -191,5 +198,56 @@ def test_gguf_safetensors_and_sharding() -> None:
     print("PASS: test_gguf_safetensors_and_sharding")
 
 
+def test_hadamard_and_baselines() -> None:
+    rng = np.random.default_rng(77)
+    # Test power-of-2 (K=128), non-power-of-2 block-Hadamard (K=192=3*64), and butterfly path (K=4096 > 2048)
+    for K in (128, 192, 4096):
+        n_rows = 32 if K == 4096 else 256
+        W = rng.standard_normal((n_rows, K)).astype(np.float32)
+        X = rng.standard_normal((4, K)).astype(np.float32)
+        # Inject a 20x RMS spike into X[:, 0] to verify genuine outlier flattening (not just permutation)
+        X[:, 0] = 20.0
+        rot = OrthogonalHadamard(K, seed=99)
+        W_r = rot.apply(W)
+        X_r = rot.apply(X)
+        assert np.allclose(X @ W.T, X_r @ W_r.T, atol=2e-3), f"Orthogonality failed for K={K}"
+        max_rms_before = float(np.max(np.abs(X[0])) / np.sqrt(np.mean(X[0] ** 2)))
+        max_rms_after = float(np.max(np.abs(X_r[0])) / np.sqrt(np.mean(X_r[0] ** 2)))
+        assert max_rms_after < 0.5 * max_rms_before, f"Expected outlier flattening for K={K}: {max_rms_before} -> {max_rms_after}"
+
+    # Verify _fwht_blocks_inplace mutates non-contiguous (Fortran-order) arrays in place
+    mat_f = np.asfortranarray(rng.standard_normal((4, 128)).astype(np.float32))
+    mat_copy = mat_f.copy()
+    _fwht_blocks_inplace(mat_f, 64)
+    assert not np.allclose(mat_f, mat_copy), "_fwht_blocks_inplace failed to write back non-contiguous array"
+
+    # Smoke + boundary tests for SVD, cluster routing, and static pruning baselines
+    V, K, N = 128, 64, 6
+    W = rng.standard_normal((V, K)).astype(np.float32) * 0.2
+    X = rng.standard_normal((N, K)).astype(np.float32)
+    ref_ids = np.argsort(X @ W.T, axis=1)[:, ::-1][:, :10]
+    head_bytes = V * K * 2
+    svd = eval_low_rank_svd(W, X, ref_ids, [1, 10], [8, 16], M_cands=32, head_bytes=head_bytes)
+    assert len(svd) == 2 and 0.0 <= svd[0]["recalls"][1] <= 1.0
+    # Boundary: M_cands > V clamps to V (recall == 1.0), M_cands == 0 returns recall == 0.0
+    svd_all = eval_low_rank_svd(W, X, ref_ids, [1, 10], [8], M_cands=V + 20, head_bytes=head_bytes)
+    assert svd_all[0]["candidates_m"] == V and svd_all[0]["recalls"][10] == 1.0
+    svd_zero = eval_low_rank_svd(W, X, ref_ids, [1, 10], [8], M_cands=0, head_bytes=head_bytes)
+    assert svd_zero[0]["candidates_m"] == 0 and svd_zero[0]["recalls"][1] == 0.0
+
+    clu = eval_cluster_routing(W, X, ref_ids, [1, 10], n_clusters=16, target_cand_budgets=[("32", 32)], head_bytes=head_bytes)
+    assert len(clu) == 1 and 0.0 <= clu[0]["recalls"][1] <= 1.0
+    try:
+        eval_cluster_routing(W, X, ref_ids, [1], n_clusters=V + 1, target_cand_budgets=[("32", 32)], head_bytes=head_bytes)
+        raise AssertionError("Expected ValueError for n_clusters > V")
+    except ValueError:
+        pass
+
+    stp = eval_static_vocab_pruning(V, ref_ids, [1, 10], head_bytes=head_bytes, vocab_sizes=(32, 64))
+    assert len(stp) == 2 and 0.0 <= stp[0]["recalls"][1] <= 1.0
+    print("PASS: test_hadamard_and_baselines")
+
+
 if __name__ == "__main__":
     test_gguf_safetensors_and_sharding()
+    test_hadamard_and_baselines()
