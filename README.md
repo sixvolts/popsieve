@@ -95,8 +95,8 @@ python3 python/vspark_analyze.py --quick /path/to/model.gguf --activations hidde
 
 - [x] High-level overview (`README.md`) & technical deep dive ([`docs/deepdive.md`](docs/deepdive.md))
 - [x] **Portable Reference & Simulator (`include/`, `reference/`, `python/`):** C99 reference library (`F32`/`F16`/`BF16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`), unit tests, and zero-dependency GGUF/Safetensors recall@k + bandwidth analyzer across 1b/2b weights and 1b–4b activations
-- [ ] **Multi-Backend PoCs (`backends/`):** Standalone CPU SIMD + HIP / CUDA / Metal / Vulkan microbenchmarks and parity tests
-- [ ] **Cross-Model Study (`benchmarks/`):** Systematic evaluation across speculative drafters, ultra-sparse MoEs, and compact large-vocab dense models
+- [x] **Multi-Backend PoCs (`backends/`):** Standalone **x86-64 AVX2 / ARM64 NEON CPU SIMD** and **AMD ROCm/HIP** (`gfx1030` & `gfx906`) bit-exact PoCs & microbenchmarks *(CUDA / Metal / Vulkan ports planned)*
+- [x] **Cross-Model & Real-Activation Study ([`benchmarks/`](benchmarks/README.md)):** Real pre-LM-head activation analysis on Inkling-2-Mini & Qwen4-35B-A3B (`dynamic_x` vs. `static_w`, `2b × 50% dynamic_x` Pareto win, `4b @ 6σ` outlier headroom) + 7-model archetype survey & CPU/GPU silicon timings
 
 ---
 

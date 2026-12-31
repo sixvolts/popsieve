@@ -29,6 +29,7 @@ _GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
 class SweepRow:
     weight_bits: int
     act_bits: int
+    clip_sigma: float
     energy_mode: str
     k_eff: int
     r_per_wave: int
@@ -182,33 +183,40 @@ def analyze_model(
                 _, ref_ids = lib.full_gemv_topk(head, X, k_max=k_max)
                 dt_ref = time.perf_counter() - t_ref
 
-                # Configure sweep grid
+                # Configure sweep grid: (weight_bits, act_bits, clip_sigma, energy_mode, max_words, r_per_wave)
                 n_words = idx_1b.n_words
                 w_cap = 80 if n_words > 80 else (n_words // 2 if n_words >= 32 else 0)
 
                 configs = []
                 if quick:
-                    configs.append((1, 3, "full", 0, 2))
+                    configs.append((1, 3, 3.0, "full", 0, 2))
+                    configs.append((1, 4, 6.0, "full", 0, 2))
                     if w_cap > 0:
-                        configs.append((1, 3, "dynamic_x", w_cap, 2))
-                        configs.append((1, 3, "static_w", w_cap, 2))
-                    configs.append((2, 3, "full", 0, 2))
+                        configs.append((1, 3, 3.0, "dynamic_x", w_cap, 2))
+                        configs.append((1, 3, 3.0, "static_w", w_cap, 2))
+                    configs.append((2, 3, 3.0, "full", 0, 2))
+                    configs.append((2, 4, 6.0, "full", 0, 2))
                     if w_cap > 0:
-                        configs.append((2, 3, "dynamic_x", w_cap, 2))
+                        configs.append((2, 3, 3.0, "dynamic_x", w_cap, 2))
                 else:
                     for wb in (1, 2):
-                        for ab in (2, 3):
-                            configs.append((wb, ab, "full", 0, 2))
-                        configs.append((wb, 3, "full", 0, 1))
+                        configs.append((wb, 2, 3.0, "full", 0, 2))
+                        configs.append((wb, 3, 3.0, "full", 0, 2))
+                        configs.append((wb, 4, 6.0, "full", 0, 2))
+                        configs.append((wb, 3, 3.0, "full", 0, 1))
                         if w_cap > 0:
-                            configs.append((wb, 3, "dynamic_x", w_cap, 2))
-                            configs.append((wb, 3, "static_w", w_cap, 2))
-                            configs.append((wb, 3, "hybrid", w_cap, 2))
+                            configs.append((wb, 3, 3.0, "dynamic_x", w_cap, 2))
+                            configs.append((wb, 4, 6.0, "dynamic_x", w_cap, 2))
+                            configs.append((wb, 3, 3.0, "static_w", w_cap, 2))
+                            configs.append((wb, 3, 3.0, "hybrid", w_cap, 2))
 
                 sweep_rows: List[SweepRow] = []
-                for wb, ab, emode, mw, rpw in configs:
+                for wb, ab, csig, emode, mw, rpw in configs:
                     idx = idx_1b if wb == 1 else idx_2b
-                    cids = lib.shortlist(idx, X, act_bits=ab, r_per_wave=rpw, max_words=mw, energy_mode=emode)
+                    cids = lib.shortlist(
+                        idx, X, act_bits=ab, r_per_wave=rpw,
+                        max_words=mw, energy_mode=emode, clip_sigma=csig,
+                    )
                     recalls = _compute_recalls(cids, ref_ids, k_values)
                     k_eff = head.K if (emode == "full" or mw == 0 or mw >= n_words) else min(mw * 32, head.K)
                     s1_mib, s2_mib, h_spd, full_spd = _estimate_bytes(head, idx, k_eff, rpw)
@@ -216,6 +224,7 @@ def analyze_model(
                     sweep_rows.append(SweepRow(
                         weight_bits=wb,
                         act_bits=ab,
+                        clip_sigma=csig,
                         energy_mode=emode,
                         k_eff=k_eff,
                         r_per_wave=rpw,
@@ -249,7 +258,7 @@ def analyze_model(
 
                 return {
                     "model_name": head.model_name,
-                    "file": str(model_path),
+                    "file": model_path.name,
                     "architecture": head.architecture,
                     "tensor_name": head.tensor_name,
                     "is_tied_embedding": head.is_tied_embedding,
@@ -310,14 +319,14 @@ def _print_report(res: Dict, k_values: Sequence[int]) -> None:
 
     k_hdr = " | ".join(f"R@{k:<2d}" for k in k_values)
     print()
-    print(f"| Config (W/A/Mode)      | K_eff | r | M (%)         | {k_hdr} | Step MiB | Head BW | Step Est |")
-    print(f"| ---------------------- | ----: | -: | ------------: | " + " | ".join("-----:" for _ in k_values) + " | -------: | ------: | -------: |")
+    print(f"| Config (W/A@sig/Mode)    | K_eff | r | M (%)         | {k_hdr} | Step MiB | Head BW | Step Est |")
+    print(f"| ------------------------ | ----: | -: | ------------: | " + " | ".join("-----:" for _ in k_values) + " | -------: | ------: | -------: |")
     for row in res["sweep"]:
-        cfg = f"{row['weight_bits']}b / {row['act_bits']}b / {row['energy_mode']}"
+        cfg = f"{row['weight_bits']}b/{row['act_bits']}b@{row['clip_sigma']:.0f}s/{row['energy_mode']}"
         k_cols = " | ".join(f"{100.0 * row['recalls'].get(k, 0.0):5.1f}%" for k in k_values)
         m_str = f"{row['candidates_m']} ({row['shortlist_pct']:.2f}%)"
         print(
-            f"| {cfg:<22s} | {row['k_eff']:5d} | {row['r_per_wave']:1d} | {m_str:>13s} | "
+            f"| {cfg:<24s} | {row['k_eff']:5d} | {row['r_per_wave']:1d} | {m_str:>13s} | "
             f"{k_cols} | {row['total_step_mib']:8.1f} | {row['head_bw_speedup']:6.2f}x | {row['full_step_bw_speedup']:7.2f}x |"
         )
 

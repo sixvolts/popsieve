@@ -1,0 +1,136 @@
+# VSpark Benchmarks & Real-Activation Study
+
+This directory stores structured recall, ablation, and real-hardware latency data for VSpark across model archetypes and backends.
+
+## 1. Real Pre-LM-Head Activation Study: Inkling-2-Mini & Qwen4-35B-A3B
+
+To avoid synthetic-probe bias, we captured unmodified pre-LM-head hidden states (`result_norm`, directly before `output.weight`) across prose, Python/C code, and structured JSON prompts using `llama.cpp` on AMD Radeon Pro V620:
+
+- **Inkling-2-Mini** (`Inkling-2-Mini-UD-Q4_K_XL.gguf`, MoE 8/128 experts, `Q8_0` head `[201,024 × 2,304] = 469.3 MiB`, **~21.3%** of `~2,208 MiB` active decode weights):
+  - `N = 321` real tokens · `max/rms` median **10.72×** (max **19.82×**) · top 50% of 32-dim words carry **66.3%** of activation L2 energy.
+  - Raw JSON: [`data/inkling2_real_activations.json`](data/inkling2_real_activations.json)
+- **Qwen4-35B-A3B** (`Qwen4-35B-A3B-UD-Q4_K_XL` split GGUF, MoE 8/256 experts + PLE, `Q6_K` head `[248,320 × 2,048] = 397.9 MiB`, **~13.2%** of `~3,017 MiB` active decode weights):
+  - `N = 302` real tokens · `max/rms` median **12.11×** (max **26.74×**) · top 50% of 32-dim words carry **70.0%** of activation L2 energy.
+  - Raw JSON: [`data/qwen4_real_activations.json`](data/qwen4_real_activations.json)
+
+### Key Takeaways
+
+1. **Dynamic activation-energy filtering (`dynamic_x`) beats static weight pruning (`static_w` / `gufo`) on real hidden states:** At identical 50% channel budgets, 1-bit `dynamic_x` outperforms `static_w` by **+1.3% to +2.2% on R@1**, **+1.6% to +4.4% on R@16**, and **+2.8% to +6.5% on R@40** (with 2-bit showing +0.3% to +1.0% R@1, +1.9% to +2.6% R@16, and +3.7% to +4.5% R@40).
+2. **Pareto winner on Inkling-2-Mini (`2b / 4b@6σ / 50% dyn_x` vs. `1b / 3b@3σ / full`):** Spending the same ~60 MiB/step bandwidth budget on 2-bit weights over the active 50% of channels beats 1-bit over 100% of channels on **every** recall metric (**+4.5% R@16**, **+5.1% R@40**, **100.0% R@1**) *and* runs **faster** on AVX2 CPU, V620, and MI50 because it halves loop iterations while issuing dual memory loads per word.
+3. **Free recall upgrade (`4b @ 6.0σ` activations):** Because real hidden states contain 10–27× RMS outlier channels, `4b @ 6.0σ` preserves the exact same body bin width as `3b @ 3.0σ` (`6.0σ / 16 == 3.0σ / 8 == 0.375σ`) while doubling outlier headroom with **zero extra DRAM weight reads** (only `+2–4 µs` on V620/MI50 at `N = 1`).
+4. **Model-specific sweet spots:** Qwen4 is naturally 1-bit friendly (`1b / 4b@6σ / full` hits **99.7% R@1 / 99.2% R@16 / 98.2% R@40**), while Inkling-2-Mini gains substantially from 2-bit for `top_k > 1` (`2b / 4b@6σ / 50% dyn_x` or `full`).
+
+### Recall@k Tables (Real Hidden States, `r = 2`, 0.78% of vocab shortlisted)
+
+#### Inkling-2-Mini (`N = 321`)
+| Config (`W/A@σ/Mode`) | `K_eff` | `R@1` | `R@10` | `R@16` | `R@40` | Step MiB | Head BW | Est. Step |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1b/2b@3s/full` | 2304 | 98.4% | 91.3% | 87.9% | 81.8% | 59.7 | 7.86x | 1.23x |
+| `1b/3b@3s/full` | 2304 | 99.7% | 93.2% | 90.3% | 85.3% | 59.7 | 7.86x | 1.23x |
+| `1b/4b@6s/full` | 2304 | 99.7% | 94.4% | 91.6% | 87.1% | 59.7 | 7.86x | 1.23x |
+| `1b/3b@3s/dynamic_x` | 1152 | 99.1% | 85.9% | 81.2% | 71.9% | 32.1 | 14.63x | 1.25x |
+| `1b/3b@3s/static_w` | 1152 | 96.9% | 84.8% | 79.6% | 69.1% | 32.1 | 14.63x | 1.25x |
+| `2b/3b@3s/dynamic_x` | 1152 | 100.0% | 95.1% | 92.7% | 86.8% | 60.5 | 7.76x | 1.23x |
+| **`2b/4b@6s/dynamic_x`** | **1152** | **100.0%** | **96.5%** | **94.8%** | **90.4%** | **60.5** | **7.76x** | **1.23x** |
+| `2b/3b@3s/static_w` | 1152 | 99.7% | 94.1% | 90.8% | 83.0% | 60.5 | 7.76x | 1.23x |
+| `2b/3b@3s/full` | 2304 | 100.0% | 97.8% | 96.6% | 94.0% | 115.7 | 4.05x | 1.19x |
+| **`2b/4b@6s/full`** | **2304** | **100.0%** | **98.4%** | **97.5%** | **95.9%** | **115.7** | **4.05x** | **1.19x** |
+
+#### Qwen4-35B-A3B (`N = 302`)
+| Config (`W/A@σ/Mode`) | `K_eff` | `R@1` | `R@10` | `R@16` | `R@40` | Step MiB | Head BW | Est. Step |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1b/2b@3s/full` | 2048 | 99.0% | 98.7% | 98.5% | 96.8% | 64.7 | 6.15x | 1.12x |
+| `1b/3b@3s/full` | 2048 | 99.3% | 99.1% | 99.0% | 98.1% | 64.7 | 6.15x | 1.12x |
+| **`1b/4b@6s/full`** | **2048** | **99.7%** | **99.3%** | **99.2%** | **98.2%** | **64.7** | **6.15x** | **1.12x** |
+| `1b/3b@3s/dynamic_x` | 1024 | 98.7% | 96.7% | 95.6% | 91.4% | 34.4 | 11.58x | 1.14x |
+| `1b/4b@6s/dynamic_x` | 1024 | 99.0% | 96.9% | 95.8% | 91.7% | 34.4 | 11.58x | 1.14x |
+| `1b/3b@3s/static_w` | 1024 | 97.4% | 93.0% | 91.2% | 84.9% | 34.4 | 11.58x | 1.14x |
+| `2b/3b@3s/dynamic_x` | 1024 | 99.3% | 98.8% | 98.6% | 97.0% | 65.6 | 6.06x | 1.12x |
+| `2b/4b@6s/dynamic_x` | 1024 | 99.3% | 98.9% | 98.6% | 96.9% | 65.6 | 6.06x | 1.12x |
+| `2b/3b@3s/static_w` | 1024 | 98.3% | 97.0% | 96.0% | 92.5% | 65.6 | 6.06x | 1.12x |
+| `2b/3b@3s/full` | 2048 | 99.7% | 99.6% | 99.6% | 99.4% | 126.3 | 3.15x | 1.10x |
+| **`2b/4b@6s/full`** | **2048** | **100.0%** | **99.8%** | **99.7%** | **99.6%** | **126.3** | **3.15x** | **1.10x** |
+
+---
+
+## 2. `clip_sigma × act_bits` Ablation (Real Hidden States, Full `K`, `r = 2`)
+
+| Model | `W / A` | `2.0σ` (R@1/16/40) | `3.0σ` (R@1/16/40) | `4.0σ` (R@1/16/40) | `6.0σ` (R@1/16/40) | `8.0σ` (R@1/16/40) | `12.0σ` (R@1/16/40) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Inkling-2-Mini | `1b / 3b` | 100.0 / 89.8 / 84.0 | **99.7 / 90.3 / 85.3** | 99.1 / 90.5 / 85.2 | 98.8 / 89.9 / 84.5 | 98.4 / 88.0 / 81.9 | 98.8 / 85.0 / 77.5 |
+| Inkling-2-Mini | `1b / 4b` | — | 99.7 / 91.0 / 86.2 | — | **99.7 / 91.6 / 87.1** | — | 99.7 / 90.4 / 85.7 *(10σ)* |
+| Inkling-2-Mini | `2b / 3b` | 100.0 / 95.8 / 92.6 | 100.0 / 96.6 / 94.0 | 99.7 / 96.7 / 94.4 | **100.0 / 96.7 / 94.6** | 100.0 / 96.3 / 93.6 | 100.0 / 94.2 / 90.2 |
+| Inkling-2-Mini | `2b / 4b` | — | 100.0 / 96.8 / 94.6 | — | **100.0 / 97.5 / 95.9** | — | 100.0 / 97.3 / 95.5 *(10σ)* |
+| Qwen4-35B-A3B | `1b / 3b` | 99.0 / 99.1 / 98.1 | **99.3 / 99.0 / 98.1** | 99.3 / 99.0 / 97.9 | 99.0 / 98.9 / 97.3 | 99.0 / 98.3 / 96.3 | 99.0 / 97.8 / 94.9 |
+| Qwen4-35B-A3B | `1b / 4b` | — | 99.3 / 99.2 / 98.4 | — | **99.7 / 99.2 / 98.2** | — | 99.7 / 99.0 / 97.6 *(10σ)* |
+| Qwen4-35B-A3B | `2b / 4b` | — | 99.7 / 99.5 / 99.4 | — | **100.0 / 99.7 / 99.6** | — | 99.7 / 99.6 / 99.4 *(10σ)* |
+
+---
+
+## 3. Standalone Backend Silicon Benchmarks (Phase 3 PoCs)
+
+All backends verified **100% bit-exact** against the C99 reference `libvspark` across `1b/2b` weights, `2..4b` activations, `full`/`dynamic_x`/`static_w`/`hybrid` energy modes, multi-chunk `N=11`, `r=1,2`, `K=173`, `Q8_0` & `F32` Stage-2 gather, and `NaN`/zero/OOB-ID edge cases.
+
+### AMD Radeon Pro V620 (`gfx1030`, 32 GiB GDDR6, 128 MB Infinity Cache, Wave32) — `N = 1`
+| Model Shape (`Q8_0` Head) | Config | S1 Bytes | Stage 1 (µs) | Stage 2 (µs) | Total (µs) | S1 Eff BW |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 3b@3s / full` | 56.0 MiB | 98.7 | 66.8 | **165.4** | 595.5 GB/s |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 4b@6s / full` | 56.0 MiB | 103.1 | 66.5 | **169.5** | 570.0 GB/s |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `1b / 3b@3s / 50% dyn_x` | 28.4 MiB | 74.8 | 66.6 | **141.5** | 397.9 GB/s |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | **`2b / 4b@6s / 50% dyn_x`** | **56.8 MiB** | **96.9** | **67.2** | **164.1** | **614.6 GB/s** |
+| Inkling-2-Mini (201k × 2304, 469 MiB) | `2b / 4b@6s / full` | 112.1 MiB | 144.9 | 67.3 | **212.2** | 811.1 GB/s |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `1b / 3b@3s / full` | 61.6 MiB | 106.6 | 71.0 | **177.6** | 605.6 GB/s |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | **`1b / 4b@6s / full`** | **61.6 MiB** | **109.1** | **70.7** | **179.8** | **591.6 GB/s** |
+| Qwen4-35B-A3B (248k × 2048, 515 MiB) | `2b / 4b@6s / 50% dyn_x` | 62.5 MiB | 103.1 | 71.7 | **174.7** | 636.0 GB/s |
+
+### AMD Instinct MI50 (`gfx906`, 32 GiB HBM2, Wave64) — `N = 1` & `N = 8`
+| Model Shape (`Q8_0` Head) | Config | `N = 1` Total (µs) | `N = 8` Total (µs) |
+| --- | --- | ---: | ---: |
+| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / full` | 305.1 *(174.3 S1 + 130.8 S2)* | 1221.6 *(965.6 + 256.1)* |
+| Inkling-2-Mini (201k × 2304) | `1b / 4b@6s / full` | 309.2 *(182.6 S1 + 126.6 S2)* | 1372.5 *(1119.0 + 253.4)* |
+| Inkling-2-Mini (201k × 2304) | **`2b / 4b@6s / 50% dyn_x`** | **283.8** *(157.1 S1 + 126.7 S2)* | **1084.3** *(830.2 + 254.2)* |
+| Inkling-2-Mini (201k × 2304) | `2b / 4b@6s / full` | 367.9 *(241.0 S1 + 126.9 S2)* | 1733.4 *(1477.3 + 256.0)* |
+| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / full` | 324.9 *(182.4 S1 + 142.5 S2)* | 1266.6 *(999.0 + 267.6)* |
+| Qwen4-35B-A3B (248k × 2048) | **`1b / 4b@6s / full`** | **327.7** *(190.1 S1 + 137.6 S2)* | **1414.8** *(1144.7 + 270.1)* |
+| Qwen4-35B-A3B (248k × 2048) | `2b / 4b@6s / 50% dyn_x` | 303.5 *(165.9 S1 + 137.6 S2)* | 1124.7 *(861.4 + 263.3)* |
+
+### Desktop CPU: AMD Ryzen 7 5800XT (8C/16T, AVX2 `VPSHUFB` Popcount, 32 MiB L3) — Stage 1 Only
+| Model Shape | Config | C99 Ref (`N=1`) | AVX2 SIMD (`N=1`) | Speedup | Eff BW (`N=1`) | AVX2 (`N=8`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / full` | 6.76 ms | **1.68 ms** | 4.02x | 34.9 GB/s | 6.22 ms *(4.32x)* |
+| Inkling-2-Mini (201k × 2304) | `1b / 3b@3s / 50% dyn_x` | 2.17 ms | **0.49 ms** | 4.43x | **60.7 GB/s** *(L3)* | 3.36 ms *(5.17x)* |
+| Inkling-2-Mini (201k × 2304) | **`2b / 4b@6s / 50% dyn_x`** | 4.67 ms | **1.61 ms** | 2.90x | **37.0 GB/s** | 7.52 ms *(5.01x)* |
+| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / full` | 3.90 ms | **1.84 ms** | 2.12x | 35.1 GB/s | — |
+| Qwen4-35B-A3B (248k × 2048) | `1b / 3b@3s / 50% dyn_x` | 2.45 ms | **0.53 ms** | 4.58x | **61.4 GB/s** *(L3)* | — |
+| Qwen4-35B-A3B (248k × 2048) | `2b / 4b@6s / 50% dyn_x` | 5.18 ms | **1.76 ms** | 2.94x | 37.2 GB/s | — |
+
+---
+
+## 4. Cross-Family Model Archetype Survey (Synthetic-Realistic Probes, `N = 24`)
+
+| Model | Archetype | Head (`V × K`, Quant) | Head % Active | 1b Index | Head BW (1b) | Est. Full-Step | Primary VSpark Win |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Qwen3.5-0.8B** | Compact dense | 248k × 1024 (`Q6_K`, tied) | **38.1%** | 31.3 MiB | 6.06x | **1.47x** | Direct decode + drafters |
+| **Gemma-4-26B-A4B** | Ultra-sparse MoE | 262k × 2816 (`Q8_0`, tied) | **22.5%** | 89.0 MiB | 7.89x | **1.25x** | Direct decode + drafters |
+| **Inkling-2-Mini** | Ultra-sparse MoE | 201k × 2304 (`Q8_0`) | **21.3%** | 56.0 MiB | 7.86x | **1.23x** | Direct decode + DSpark |
+| **Gemma-4-E4B** | Compact PLE dense | 262k × 2560 (`Q5_K`, tied) | **14.5%** | 81.0 MiB | 5.21x | **1.13x** | Direct decode + drafters |
+| **Qwen4-35B-A3B** | Ultra-sparse MoE + PLE | 248k × 2048 (`Q6_K`) | **13.2%** | 61.6 MiB | 6.15x | **1.12x** | Direct decode + MTP |
+| **Qwen3.8-27B** | Large dense control | 248k × 5120 (`Q6_K`) | 6.2% | 152.5 MiB | 6.21x | 1.05x | Speculative drafters (MTP) |
+| **Muse-Glimmer-1.5-30B** | Large dense control | 202k × 6656 (`Q4_K`) | 5.1% | 161.2 MiB | 4.32x | 1.04x | Speculative drafters (DFlash2) |
+
+---
+
+## Reproducing
+
+```bash
+# 1. Build C99 reference + AVX2/NEON CPU SIMD backend
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/bench_cpu_simd
+
+# 2. Run offline model analyzer (pass --activations hidden.npy for real activations)
+python3 python/vspark_analyze.py /path/to/model.gguf --activations hidden.npy --json report.json
+
+# 3. Build & run standalone AMD HIP PoC (set ARCH=gfx1030, gfx906, gfx1100, gfx942, ...)
+make -C backends/hip ARCH=gfx1030 && ./backends/hip/bench_hip_gfx1030
+```
