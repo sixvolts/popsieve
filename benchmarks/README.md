@@ -182,6 +182,17 @@ Using the exact same real pre-LM-head activations (`inkling2_hidden.npy` `N=321`
 | Static-BPE-Prefix *(VocabTrim/FR-Spec, `32k`)* | 52.5 | 7.58x | 95.7% | 92.3% | 91.0% | 88.9% |
 | Static-BPE-Prefix *(VocabTrim/FR-Spec, `64k`)* | 105.0 | 3.79x | 98.7% | 97.3% | 96.9% | 95.8% |
 
+### End-to-End `llama.cpp` Engine Validation (Stateless In-LDS Hadamard 1b / 3b@3σ)
+
+Measured after porting the zero-VRAM stateless involution FWHT (see [`docs/deepdive.md`](../docs/deepdive.md#43-production-gpu-engine-implementation-notes-lessons-from-llamacpp-v620--mi50)) into both `llama.cpp` AMD furnace forks (`n_predict = 256` greedy `llama-server` + `test-shortlist-graph` full-head overlap):
+
+| GPU & Model | Head `K` (FWHT) | Full LM Head | PopSieve Unrot (`HAD=0`) | **PopSieve Hadamard (`HAD=1`)** | Full-Head Overlap (`test-shortlist-graph`) |
+| --- | --- | ---: | ---: | ---: | --- |
+| **V620** Inkling-2-Mini + DSpark (`n_max=7`) | `2304` *(9×256, 2-rnd)* | 87.91 t/s *(55.2% acc)* | 94.30 t/s *(55.3% acc)* | **94.32 t/s** *(+7.3%, 55.3% acc)* | `k=10`: **10/10** (7/7 rows); `k=40` row 0: `34/40 →` **38/40** |
+| **MI50** Inkling-2-Mini + DSpark (`n_max=7`) | `2304` *(9×256, 2-rnd)* | 76.45 t/s *(68.1% acc)* | 81.28 t/s *(68.2% acc)* | **80.63 t/s** *(+5.5%, 68.5% acc)* | `k=10`: 68/70; `k=40`: up to **40/40** |
+| **V620** Qwen3.8-27B + MTP (`n_max=3`) | `5120` *(5×1024, 2-rnd)* | 59.88 t/s *(77.7% acc)* | 67.03 t/s *(77.7% acc)* | **66.95 t/s** *(+11.8%, 77.7% acc)* | `k=10`: `8/10 →` **10/10**; `k=40`: `37/40 →` **40/40** *(MI50: **39/40**)* |
+| **V620** Muse-Glimmer-1.5-30B + DFlash2 (`n_max=5`) | `6656` *(13×512, 2-rnd)* | 57.76 t/s *(40.4% acc)* | 59.17 t/s *(40.4% acc)* | **58.13 t/s** *(+0.6%, exact 167/413 acc)* | Exact draft parity vs. full head |
+
 ---
 
 ## Reproducing

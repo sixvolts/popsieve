@@ -210,6 +210,32 @@ Experiments in [`gufo-org/gufo`](https://github.com/gufo-org/gufo) showed that w
    - Memory footprint is ~2x the 1-bit index: still **~2.2x** smaller than `Q4_K`, **~4.2x** smaller than `Q8_0`, and **~7.9x** smaller than `FP16`/`BF16`.
    - Combining `weight_bits = 2` with `use_hadamard = 1` pushes full-`K` recall to **100.0% R@16 / 99.9% R@40** when ultra-strict large-`k` recall is needed.
 
+### 4.3 Production GPU Engine Implementation Notes (Lessons from `llama.cpp` V620 & MI50)
+
+Porting Hadamard PopSieve into production `llama.cpp` inference engines (`gfx1030` Wave32 and `gfx906` Wave64 with canonical and GCN-repacked weights) surfaced six high-leverage design patterns for CUDA, Metal, Vulkan, vLLM, SGLang, or MLX implementations:
+
+1. **Zero-VRAM, table-free 2-round FWHT (stateless hash + in-place involution):**
+   The portable C99 reference stores explicit `d1[K]`, `perm[K]`, `d2[K]` arrays for arbitrary seeded permutations, but a GPU engine can eliminate **all** rotation metadata and secondary scratch buffers:
+   - Generate Rademacher $\pm 1$ signs on the fly with a stateless MurmurHash3 `fmix32` integer hash (`0` bytes persistent VRAM, `0` extra graph tensors).
+   - For non-power-of-2 even $K = n_{\text{blks}} \cdot B \le 8192$ ($B = K \mathbin{\&} -K$, e.g. `2304 = 9 × 256`, `5120 = 5 × 1024`, `6656 = 13 × 512`), replace Fisher-Yates with the exact **in-place involution**:
+
+     ```math
+     P(b, i) = \big((i - b) \bmod n_{\text{blks}},\; i\big)
+     ```
+
+     Guarding swaps with `if (b < b2) swap(s[c], s[c2])` makes every pair single-writer and race-free inside a **single** $\le 32\text{ KiB}$ LDS buffer (`s[K]` for $K \le 8192$), while exchanging $\lfloor B / n_{\text{blks}} \rfloor$ or $\lceil B / n_{\text{blks}} \rceil$ elements between every pair of blocks (virtually identical `10.72× → 3.64×` outlier collapse on real Inkling-2-Mini activations vs. `3.62×` for Fisher-Yates). *(Note: for exotic widths where $n_{\text{blks}} > B$, e.g. $K = 1056 = 33 \times 32$, each block maps into $B$ distinct block indices while remaining strictly orthogonal $Q^\top Q = I$.)*
+   - Fuse `1.0f / sqrtf((float) B)` into the final butterfly stage (`h == B / 2`) to eliminate a separate LDS rescaling pass and `__syncthreads()`.
+2. **Disable default word-skipping (`max_active_words = 0`) when Hadamard is active:**
+   Because orthogonal FWHT deliberately delocalizes activation energy uniformly across all $K$ coordinates, leaving a default `dynamic_x` word cap (`80`/`128` words) active on wide-$K$ models (`K > 2560`) discards 20–50% of rotated signal energy. Treat **Hadamard + full $K$** and **unrotated + `dynamic_x` plane skipping** as mutually exclusive defaults (unless overridden explicitly). On Qwen3.8-27B (`K = 5120`), removing the default cap under Hadamard lifted top-40 full-head overlap from `37/40` (unrotated or capped-Hadamard on V620; `34/40` capped-Hadamard on MI50) to **`40/40`** on V620 (`39/40` on MI50) and top-10 from `8/10` to **`10/10`**.
+3. **Hadamard makes `3b @ 3σ` activations optimal again:**
+   Unrotated activations needed `4b @ 6σ` solely to survive `11–27×` RMS outlier spikes. Once Hadamard collapses `max/rms` to `~3.5×` (sub-Gaussian), `3b @ 3σ` already reaches `10/10` top-10 (`9.7/10` avg on MI50 Inkling-2) and `38–40/40` top-40 overlap on real models while saving **25% bitplane LDS** (`25.25` vs `33.25 KiB` total Stage-1 LDS at `K = 8192, N = 8`) and **25% Stage-1 ALU** over 4-bit—preserving 2-block/CU occupancy at batched `N = 8`.
+4. **Dedicated `rotate_x` launch + tiled scratch pool (`<= 64` rows) beats in-kernel rotation:**
+   Adding `s_x[K]` ($\le 32\text{ KiB}$) inside the Stage-1 scoring kernel breaks 2-block/CU occupancy at wide $K$ (e.g. $K \ge 5120$) and redundantly rotates `x` on every block in the grid (~100–250× duplicate work). Launching a dedicated 1-block-per-row `rotate_x` kernel into a **tiled pool buffer** (`rot_tile = min(N, 64)`, $\le 2\text{ MiB}$ even at $K = 8192$) rotates each row once, caps peak VRAM for large $N$, keeps Stage-1 peak occupancy, and adds ~0% measurable end-to-end latency overhead.
+5. **FP32 overflow/underflow guard & non-finite sanitization inside FWHT:**
+   A single `NaN`/`Inf` entry in `x` poisons all $K$ outputs during an unguarded butterfly, and extreme finite inputs $> \text{FLT\_MAX} / B$ can overflow to $\infty - \infty = \text{NaN}$. Pre-checking `max_abs` (rescaling nonzero `max_abs` outside $[10^{-20}, 10^{30}]$, ideally with exact power-of-2 `ldexpf(1.0f, ±64)`) and zeroing non-finite inputs before Round 1 keeps normal rows bit-exact and prevents internal butterfly `NaN`s on adversarial activations.
+6. **Graph-reuse & multi-consumer consistency:**
+   In graph-caching engines (`llama.cpp`, CUDA/HIP Graphs), `use_hadamard` must be part of the graph-reuse key (`allow_reuse()` / graph hash) and propagated identically to **every** consumer of the sign table (both `shortlist` and DSpark's calibrated `dspark_approx_base` / `base_approx`), while leaving auxiliary unrotated heads (such as DSpark's 2-bit Markov `w2`) untouched.
+
 ---
 
 ## 5. Stage 2: Exact Gather-GEMV & Fallback Invariants
