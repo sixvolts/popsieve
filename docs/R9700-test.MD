@@ -116,3 +116,84 @@ Model: `Qwen3.8-27B-UD-Q4_K_XL.gguf` + `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (`V = 2
    - **`dflash.selector_softcap_mode = after_correction`:** DFlash2 GGUFs using string `selector_softcap_mode` (rather than boolean `selector_softcap_after_correction`) apply softcapping post-selector, meaning the draft LM head has no pre-selector softcap and safely enables `GGML_HINT_DRAFT_HEAD`.
    - **NVFP4 merged MoE scales on looped layers:** `Swift-Inkling-2-Mini-UD-Q4_K_XL` uses per-expert `ffn_gate_up_exps.scale` on physical layers `0..19` and requires `post_arch_tensors` so looped layers `24..47` inherit the scales after the generic scale pass.
    - **Overlapping rolling-window conv views:** Speculative `n_rs_seq > 0` creates overlapping `ggml_view_4d` windows in `build_conv_state_store`, requiring stride-aware `ggml_nbytes(result)` validation in `ggml_new_tensor_impl`.
+
+---
+
+## 7. Production `gufo` RDNA 3.5 (`gfx1151`) Integration (`gufo-org/gufo#2764`)
+
+Following the standalone PoC and `llama.cpp` validation above, we implemented Hadamard 1-bit shortlisting and sketch optimizations directly inside `gufo` on Strix Halo (`gfx1151`, `ROCm 7.2.3`) across three production model families — **Inkling-2-Mini (+ LFM3)**, **NemoChonk Nano 95B-A7B**, and **Qwen4-35B-A3B (+ Qwen3.8-Flash-Next)** — all verified 100% batch-invariant with **0 VGPR spills and 0 private scratch** across every new/modified kernel.
+
+### 7.1 Runtime DFlash2 — Inkling-2-Mini & LFM3 (`v_dot8_i32_iu4` + Scalar-L1 Broadcast)
+
+Replaced `gufo`'s DFlash2 Q2_K draft head copy (`144.2 MiB`), full-vocab logit buffer, and `hrows > 32` Q8_0 fallback with a Hadamard-rotated 1-bit index (`56.7 MiB`, **~140 MiB total VRAM saved** on Inkling-2-Mini; build time **`15.9 ms` vs `28.8 ms`**) scored against 4-bit symmetric-odd rotated queries (`kClipSigma = 3.0f`, exact RaBitQ least-squares scale `f`, and precomputed `int16 bias = 2·popcnt(bits) - E` for zero inner-loop popcount) using native RDNA 3.5 `v_dot8_i32_iu4` and `address_space(4)` scalar-L1 broadcast:
+
+| Model (`V × E`, `M`) | Rows | PopSieve S1 | PopSieve Total (S1+S2+Top16) | Baseline (Q2_K / Q8_0) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Inkling-2-Mini** (`200,058 × 2304`, `M=588`) | 7 | 358 µs | **422 µs** | 885 µs | **2.10×** |
+| **Inkling-2-Mini** (`200,058 × 2304`, `M=588`) | 14 | 463 µs | **573 µs** | 1,229 µs | **2.14×** |
+| **Inkling-2-Mini** (`200,058 × 2304`, `M=588`) | 28 | 841 µs | **1,032 µs** | 2,017 µs | **1.95×** |
+| **Inkling-2-Mini** (`200,058 × 2304`, `M=588`) | 56 | 1,651 µs | **2,022 µs** | 2,886 µs | **1.43×** |
+| **LFM3** (`65,536 × 2048`, `M=512`) | 15 | 172 µs | **232 µs** | 355 µs | **1.53×** |
+| **LFM3** (`65,536 × 2048`, `M=512`) | 30 | 345 µs | **477 µs** | 598 µs | **1.25×** |
+| **LFM3** (`65,536 × 2048`, `M=512`) | 45 | 481 µs | **674 µs** | 822 µs | **1.22×** |
+| **LFM3** (`65,536 × 2048`, `M=512`) | 60 | 632 µs | **892 µs** | 925 µs | **1.04×** |
+
+- **End-to-end `inkling2_bench --draft --ctx 8192`:** `ctx 4096` propose time dropped from `2.63 ms → 2.18 ms` (**-17.1%**) with exact acceptance parity (`81/322 = 25.2%`); `inkling2_spec_test` passed 100% (`40/63 = 63.5%`, 0 verify/batch/propose mismatches).
+- **Paired `gufo` server-phase check (`tests/functional/phases.py`, 2 alternating repeats, `ctx=32768`, `max_tokens=128`):** **0 slower phases** (`startup.weights`: `3518/3499 vs 3583/3533 ms`; `resume.predicted_ms`: `640/633 vs 647/654 ms`), `0` diverged text SHAs, identical acceptance (`107/107`, `114/115`, `114/115`).
+
+#### Crucial Grid-Order A/B (`dim3(n_tiles, n_chunks)` vs `dim3(n_chunks, n_tiles)`)
+When the 1-bit table exceeds Strix Halo's 32 MiB MALL (`56.7 MiB` on Inkling-2-Mini), launching **`dim3(n_tiles, n_chunks)`** co-schedules all row tiles of the *same* vocab chunk concurrently onto CUs so `view.first` hits in L2/MALL across tiles instead of streaming from DRAM `n_tiles` times:
+
+| Inkling-2-Mini Rows (`kT=7`) | `dim3(n_tiles, n_chunks)` S1 / Total | `dim3(n_chunks, n_tiles)` S1 / Total | S1 Gain |
+| --- | ---: | ---: | ---: |
+| `rows = 14` (`n_tiles = 2`) | **479 / 580 µs** | 604 / 731 µs | **+26.1%** |
+| `rows = 28` (`n_tiles = 4`) | **881 / 1,071 µs** | 1,095 / 1,308 µs | **+24.3%** |
+| `rows = 56` (`n_tiles = 8`) | **1,730 / 2,082 µs** | 2,112 / 2,489 µs | **+22.1%** |
+
+---
+
+### 7.2 NemoChonk Nano 95B-A7B — Zero-Extra-VRAM MTP Shortlist (Reusing `ScreenMatrix::prefix`)
+
+Deleted NemoChonk Nano's standalone `51.4 MB` (`49.0 MiB`) unrotated FP32-LUT `SignMatrix` (~740 lines removed) and reused the Hadamard-rotated 1-bit `ScreenMatrix::prefix` (`2,048` rotated dims) that NemoChonk's main head screener already builds at load time. Queries are quantized to 4-bit 15-level (`kDraftClipSigma = 2.9f`), scored via `v_dot8_i32_iu4` (`kT = 1/2/4/8/16`), and shortlisted with a deterministic 1,023-bin 32-group global top-`m` pass (`M = 1,024`) before exact Q8_0 Stage-2 rescoring:
+
+- **Real `NemoChonk-Nano-95B-A7B-Preview-MXFP4-Q8_0.gguf` `output.weight` (`V = 262,144`, `K = 3,072`) recall:**
+  - `M = 1,024`: **`R@1 = 100.0%`, `R@16 = 99.2%`, `R@64 = 94.5%`** (`M = 2,048`: `100.0% / 99.6% / 97.7%`) vs legacy unrotated FP32-LUT (`M = 2,048`): `68.8% / 50.4% / 45.9%`.
+- **Cold-MALL latency (`Pop(1024)+S2` vs legacy `LUT(2048)+S2`):**
+
+| Batch `N` | PopSieve S1 | Pop(1024) + S2 | Legacy LUT(2048) + S2 | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 373 µs | **394 µs** | ~421 µs *(S1 alone)* | — |
+| 2 | 376 µs | **412 µs** | 482 µs | **1.17×** |
+| 4 | 393 µs | **468 µs** | 828 µs | **1.77×** |
+| 8 | 470 µs | **612 µs** | 1,659 µs | **2.71×** |
+| 16 | 666 µs | **938 µs** | 3,212 µs | **3.42×** |
+
+---
+
+### 7.3 Qwen4-35B-A3B (`K=2048`) & Qwen3.8-Flash-Next (`K=2560`) — `head_sketch_estimate`
+
+Optimized `gufo`'s existing two-code Hadamard sketch (`V = 248,320`, 100% bit-identical to baseline across all `N = 1..64`) via step-major 4-bit `Scratch::high` (keeps up to 14 query tiles = `896 B` contiguous in the 16 KiB scalar L1), `dim3(n_tiles, blocks)` L2/MALL tiling with native DFlash2 widths (`kT = 1, 2, 4, 7, 8, 14`), nontemporal `LoadOnce` (`__builtin_nontemporal_load`) on single-pass batches (`n_tiles == 1`), and 4-plane refinement (skipping the always-zero coarse bitplane `b = 0`):
+
+| Shape | `N` | New Warm / Cold-MALL | Baseline Warm / Cold-MALL | Speedup (Warm / Cold) |
+| --- | ---: | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** (`K=2048`) | 1 | 335 / **367 µs** | 366 / 539 µs | 1.09× / **1.47×** |
+| **Qwen4-35B-A3B** (`K=2048`) | 7 | **342 / 474 µs** | 441 / 617 µs | **1.29× / 1.30×** |
+| **Qwen4-35B-A3B** (`K=2048`) | 14 | **432 / 591 µs** | 644 / 801 µs | **1.49× / 1.36×** |
+| **Qwen4-35B-A3B** (`K=2048`) | 28 | **924 / 973 µs** | 1,163 / 1,255 µs | **1.26× / 1.29×** |
+| **Qwen4-35B-A3B** (`K=2048`) | 56 | **1,798 / 1,781 µs** | 2,051 / 2,076 µs | **1.14× / 1.17×** |
+| **Qwen3.8-Flash-Next** (`K=2560`) | 7 | **416 / 594 µs** | 577 / 733 µs | **1.39× / 1.23×** |
+| **Qwen3.8-Flash-Next** (`K=2560`) | 14 | **537 / 744 µs** | 1,034 / 1,166 µs | **1.93× / 1.57×** |
+| **Qwen3.8-Flash-Next** (`K=2560`) | 28 | **1,107 / 1,171 µs** | 1,795 / 1,913 µs | **1.62× / 1.63×** |
+| **Qwen3.8-Flash-Next** (`K=2560`) | 56 | **2,153 / 2,166 µs** | 3,084 / 3,156 µs | **1.43× / 1.46×** |
+
+---
+
+### 7.4 Additional RDNA 3.5 Kernel & Numerical Hardening Lessons
+
+1. **RDNA 3.5 128-byte MALL cache-line granularity defeats word-major early exit:** Attempting an 8-step early exit inside word-major `[step][256 rows]` layout on NemoChonk (`16%` survival) still fetched `~75%` of 128-byte MALL cache lines (`8` `uint4` rows/line) and regressed `N = 4..16` by `+150..+450 µs`. This independently confirms `docs/MI100-test.MD` §7: row-major Phase 2 is strictly required for `N <= 2` early exit to save bandwidth.
+2. **Global deterministic histogram vs wave-local top-`r` on clustered vocab IDs:** When target tokens cluster inside contiguous low-ID blocks (`0..31` in one 32-lane wave), wave-local top-2 dropped clustered synthetic `R@1` to `81.2%` with zero `N = 1` speedup on NemoChonk. Keeping a global deterministic 1,023-bin 32-group top-`m` pass (or chunk-strided permutation `orig = local * n_chunks + chunk` as in DFlash2 PopSieve, which spreads contiguous token IDs across distinct chunks) prevents wave-local crowding while preserving 100% batch invariance.
+3. **Dimensionless query step prevents `vf * vf` overflow in score/variance passes:** After RMS normalization, multiplying scores by `rms` inside `DraftScoreKernel` overflows `vf * vf` on large-magnitude inputs (`1e20..1e37`) when computing mean/variance for histogram bin edges. Setting dimensionless `q.step = active ? 1.0f : 0.0f` keeps scores `O(|prefix_scales|)` with identical per-row ranking and histogram proportions across `1e-38..1e37`.
+4. **Pre-scale `ldexpf(±80)` *before* column-scale multiplication & guard `0 * Inf`:** When scaling raw inputs by per-column weights before FWHT, apply `ldexpf(±80)` to raw `in[i]` first so `v * columns[i]` cannot overflow/underflow. Guard `inv_norm > 0.0` before `v * inv_norm` (preventing `Inf * 0.0 = NaN`) and `isfinite(c_exact)` before BF16 rounding.
+5. **Zero padded tail query slots in `PrepareKernel`:** Launching `PrepareKernel` over `padded` blocks and zeroing `t >= inputs` eliminates indeterminate-memory UB in unrolled `kT` score loops at zero inner-loop branch cost.
+6. **Watch SGPR spills separately from VGPR spills on RDNA 3.5:** Trying `kT = 28` in `EstimateKernel` spilled `140` SGPRs and regressed sharply despite `0` VGPR spills; capping tiles at `kT = 7, 8, 14` kept `0` inner-loop SGPR spills and `0` VGPR/scratch spills.
+7. **ROCm 7.2 `__half2` coalesced store:** Two back-to-back scalar `__half` stores to a packed `(d, dmin)` pair in `k_q8_to_q2k` hit an LLVM instruction-selection issue on ROCm 7.2 / `gfx1151`; emitting a single aligned `__half2` store via `__halves2half2(hd, hm)` resolved it cleanly.

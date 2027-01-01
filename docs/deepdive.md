@@ -267,7 +267,7 @@ PopSieve must **never** silently alter semantics when full-vocabulary logits are
 
 | Processor / API | Stage-1 Bitwise Primitive | Shared / Fast Memory | Wave / Tile Reduction |
 | --- | --- | --- | --- |
-| **AMD ROCm / HIP** (GCN, RDNA, CDNA) | `v_xor_b32` + `v_bcnt_u32_b32` (`__popc`) | 64 KiB LDS (pre-inverted $\tilde{X}$) | `__shfl_xor` (Wave32 / Wave64) |
+| **AMD ROCm / HIP** (GCN, RDNA, CDNA) | `v_xor_b32` + `v_bcnt_u32_b32` (`__popc`); RDNA 3.5 also supports native 4-bit `v_dot8_i32_iu4` | 64 KiB LDS (pre-inverted $\tilde{X}$) or 16 KiB scalar L1 (`address_space(4)`) | `__shfl_xor` / DPP `XorLane` (Wave32 / Wave64) |
 | **NVIDIA CUDA** | `^` + `__popc` (or `LOP3` + `POPC`) | Shared memory / L1 | `__shfl_xor_sync` (Warp32) |
 | **Apple Metal** | `^` + `popcount()` | Threadgroup memory | `simd_shuffle_xor` (SIMD32) |
 | **Vulkan Compute** | `^` + `bitCount()` | `shared` workgroup memory | `subgroupShuffleXor` |
@@ -332,6 +332,13 @@ popsieve_status popsieve_joint_shortlist(
 - **Joint additive gain calibration:** Raw 1-bit (`mean(|w|)`) and 2-bit (`sum(|w|)/(K + 2·hi_cnt)`) estimates underestimate exact dot products by $\sim 2/\pi \approx 0.637\times$ and $\sim 0.861\times$ respectively relative to exact F32 `bias`. `popsieve_build_index` records the exact empirical multiplier `score_gain = sum(||w||^2) / sum(w_hat · w)` ($\sim 1.57\times$ 1-bit, $\sim 1.16\times$ 2-bit) so `popsieve_joint_shortlist_calibrated` aligns all additive terms on the same scale.
 - **Two-pass row-major early exit (`f = 0.50`):** Splitting the rotated table into word-major Phase 1 + row-major Phase 2 with Wave64 `__ballot` compaction delivers `1.37–1.76x` faster Stage 1 at `N=1` (`187 → 106 µs` on NemoChonk, `0.0%` recall loss down to `p_keep = 12%`), while full-`K` word-major remains faster at `N >= 4` due to batch weight reuse.
 
+### Engineering Notes (RDNA 3.5 / Wave32 & Production `gufo` Integration)
+- **Native 4-bit `v_dot8_i32_iu4` + scalar-L1 broadcast:** On RDNA 3.5 (`gfx1151`/`gfx1150`), unpacking 1-bit sign words to 4-bit `0/1` nibbles `(bits[w] >> g) & 0x11111111u` and scoring against 4-bit symmetric-odd rotated queries (`clip_sigma = 2.9–3.0`) via `v_dot8_i32_iu4` with `address_space(4)` scalar-L1 query broadcast and precomputed `int16 bias = 2·popcnt(bits) - E` (zero inner-loop popcount) runs with `0` VGPR/scratch spills across all batch sizes.
+- **`dim3(n_tiles, n_chunks)` grid ordering for L2/MALL reuse:** When the 1-bit table exceeds cache (`56.7 MiB` vs Strix Halo's `32 MiB` MALL), placing `n_tiles` in `blockIdx.x` co-schedules concurrent row tiles of the same vocab chunk so `view.first` hits in L2/MALL across tiles (**+22–26% Stage-1 speedup** at `N = 14..56` on Inkling-2-Mini, and **1.26–1.93× warm / 1.23–1.63× cold** at `N = 7..28` combined with step-major queries, native `kT = 7, 14` tiles, and 4-plane refinement on Qwen4/Qwen3.8 `head_sketch_estimate`). Single-pass batches (`n_tiles == 1`) additionally use nontemporal loads (`__builtin_nontemporal_load`) to avoid polluting MALL, contributing to **`1.47×` cold-MALL** overall at `N = 1` on Qwen4 `K = 2048`.
+- **Cache-line granularity vs word-major early exit:** Attempting early exit inside a word-major `[step][256 rows]` layout at `16%` survival still touches `~75%` of 128-byte RDNA 3.5 MALL lines (`8` `uint4` rows/line), confirming that row-major Phase 2 is required for `N <= 2` early exit.
+- **Reusing existing Hadamard head screeners & clustered vocab IDs:** In engines that already maintain a Hadamard-rotated 1-bit head screener (`gufo`'s `ScreenMatrix::prefix` on NemoChonk Nano), reusing it for MTP drafting saves `49.0 MiB` (`51.4 MB`) of redundant sign-table VRAM while jumping real `output.weight` `R@1` from `68.8% → 100.0%` (`R@16`: `50.4% → 99.2%`). Either chunk-strided permutation (`orig = local * n_chunks + chunk`) or a deterministic global 1,023-bin histogram prevents wave-local crowding on clustered low-ID tokens.
+- **Numerical & compiler hardening:** Keep query scale dimensionless (`step = 1.0f`) in score/variance passes to prevent `vf*vf` overflow on `1e20..1e37` inputs, apply `ldexpf(±80)` pre-scaling *before* per-column weight multiplication, zero padded tail query slots in `PrepareKernel`, and inspect SGPR spills separately from VGPR spills (`kT = 28` spilled 140 SGPRs on `gfx1151`, whereas `kT = 7/8/14` had `0` inner-loop spills). See [docs/R9700-test.MD](R9700-test.MD#7-production-gufo-rdna-35-gfx1151-integration-gufo-orggufo2764) for full tables.
+
 ---
 
 ## 7. Detailed Prototype Measurements
@@ -357,6 +364,16 @@ Measured on AMD Radeon Pro V620 (`gfx1030`, 32 GB GDDR6, 512 GB/s) and verified 
 
 *¹ Full LM-head MTP baselines are from the initial v1 shortlist commit (`193ba2798`, where Qwen4 `N=8` v1 LUT measured 1.65 ms vs. 1535 us in `5584ed072`); head-to-head re-runs in a single harness will live in `benchmarks/`.*
 *² Measured side-by-side in commit `5584ed072`. In the same commit, enabling `kv_unified` multi-sequence catch-up batching alongside v2 3-bit PopSieve reduced unequal `np=8` catch-up latency from 3296 → 1597 us (Qwen4, 2.06x) and 9134 → 3532 us (Qwen3.8, 2.59x).*
+
+### Production `gufo` RDNA 3.5 (`gfx1151`, Strix Halo) Integration (`gufo-org/gufo#2764`)
+
+| Model & Path | Metric | Baseline | With PopSieve / Sketch Opts | Gain / Notes |
+| --- | --- | ---: | ---: | --- |
+| **Inkling-2-Mini** DFlash2 (`200k × 2304`) | S1+S2+Top16 (`rows = 7 / 14 / 28 / 56`) | 885 / 1229 / 2017 / 2886 µs | **422 / 573 / 1032 / 2022 µs** | **2.10× / 2.14× / 1.95× / 1.43×**, ~140 MiB VRAM saved, `-17.1%` ctx-4k propose |
+| **LFM3** DFlash2 (`65k × 2048`) | S1+S2+Top16 (`rows = 15 / 30 / 45 / 60`) | 355 / 598 / 822 / 925 µs | **232 / 477 / 674 / 892 µs** | **1.53× / 1.25× / 1.22× / 1.04×** |
+| **NemoChonk Nano 95B** MTP (`262k × 3072`) | Cold-MALL S1+S2 (`N = 2 / 4 / 8 / 16`) | 482 / 828 / 1659 / 3212 µs | **412 / 468 / 612 / 938 µs** | **1.17×–3.42×**, `-49.0 MiB` VRAM, real `R@1 68.8% → 100.0%`, `R@16 50.4% → 99.2%` |
+| **Qwen4-35B-A3B** (`248k × 2048`) | `head_sketch_estimate` (`N = 1 / 7 / 14 / 28`, cold) | 539 / 617 / 801 / 1255 µs | **367 / 474 / 591 / 973 µs** | **1.29×–1.47×** (100% bit-exact) |
+| **Qwen3.8-Flash-Next** (`248k × 2560`) | `head_sketch_estimate` (`N = 7 / 14 / 28 / 56`, cold) | 733 / 1166 / 1913 / 3156 µs | **594 / 744 / 1171 / 2166 µs** | **1.23×–1.63×** (`1.93×` warm at `N=14`, 100% bit-exact) |
 
 ---
 
