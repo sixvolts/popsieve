@@ -112,3 +112,20 @@ All runs use the exact production 10-GPU command line (`NemoChonk-Flash-422B-A24
 
 ### Bottom Line
 On high-kurtosis heads like NemoChonk MTP (`kurtosis = 20.17`), **PopSieve Hadamard + full `K` (`r=2`)** delivers a **+3.4% single-stream** and **+8.0% 6-stream concurrent** real-world throughput win under probabilistic speculative decoding, driven directly by **+2.5 to +6.7 pp higher draft acceptance** (`R@40: 81.4% → 98.8%`).
+
+---
+
+## 5. Production Promotion & GLM-5.3-Flash Backport Update
+
+Both MI100 forks now include PopSieve Hadamard (`LLAMA_MTP_HADAMARD=1`, defaulting to full `K` / `max_active_words = 0`) with full Tier 1–3 regression coverage (NemoChonk promoted to prod; GLM-5.3-Flash `build26` canary-validated):
+
+1. **NemoChonk-Flash-422B (`nemochonk/rune` @ `2003f8d89`, promoted to prod):**
+   - **Kernel hygiene:** 0 VGPR / 0 SGPR spills across all 4 new Hadamard kernels (`11–24` VGPRs, `28–48` SGPRs).
+   - **Tier 1 + Tier 2 gate:** 5/5 stages PASS (including `K=4096` 1-round & `K=5632` 2-round CPU/GPU `x_rot` parity, `Q8_0`/`Q6_K`/`Q4_K`, `r=1`/`r=2`, zero/NaN rows, Hadamard `mtp_sign_scores`, and CPU rejection).
+   - **Tier 3 10-GPU canary:** PASS — greedy exact match (`51.8 / 52.2 t/s`, `draft=45/150`), 2-stream burst (`57.0 agg t/s`), 6-stream burst (`63.0 agg t/s`), `4,433`-tok checkpoint (`1,212 t/s` prefill, `11`-tok reuse, `135` `nh` VMAs), zero fatal/trap/fusion-overlap log entries. Promoted and serving `HTTP 200`.
+
+2. **GLM-5.3-Flash Backport (`glm53/build26` @ `cdf4947da`):**
+   - **Kernel hygiene:** 0 VGPR / 0 SGPR spills across all 70 `gfx908` kernels in `mtp-shortlist.cu.o` (435 kernels across all custom `.cu.o` units; `15–24` VGPRs, `54–56` SGPRs for the 4 Hadamard kernels).
+   - **Graph reuse & capture:** `llm_graph_params::allow_reuse` tracks both `mtp_sign_table` and `mtp_hadamard_meta` (`16 KiB` for `K=4096`, 1-round `block=4096` FWHT); zero runtime allocations during HIP graph capture.
+   - **Tier 1 + Tier 2 gate:** 5/5 stages PASS (including `K=4096` & `K=5632` Hadamard parity tests; note `Q4_K` MMQ `Q8_1`-quantized reference vs exact FP32 gather can differ by `~0.14%` on large outlier dot products, so relative+abs tolerance is recommended for `Q4_K` parity tests).
+   - **Tier 3 10-GPU canary:** PASS — greedy exact match (`23.2` cold / `48.9 t/s` warm), 2-stream burst (`37.7 agg t/s`), 6-stream burst (`92.0 agg t/s`), `7,322`-tok checkpoint (`2,090 t/s` prefill, `11`-tok reuse, `97` `nh` VMAs), zero fatal/trap/overlap/stall logs.
