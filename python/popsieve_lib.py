@@ -79,12 +79,14 @@ class _PopSieveIndex(ctypes.Structure):
         ("use_hadamard", ctypes.c_int32),
         ("hadamard_block", ctypes.c_int32),
         ("hadamard_two_round", ctypes.c_int32),
+        ("hadamard_seed", ctypes.c_uint64),
         ("hadamard_d1", ctypes.POINTER(ctypes.c_float)),
         ("hadamard_perm", ctypes.POINTER(ctypes.c_int32)),
         ("hadamard_d2", ctypes.POINTER(ctypes.c_float)),
         ("row_norm_mean", ctypes.c_float),
         ("row_norm_cv", ctypes.c_float),
         ("weight_kurtosis", ctypes.c_float),
+        ("score_gain", ctypes.c_float),
     ]
 
 
@@ -152,6 +154,8 @@ class IndexHandle:
     def row_norm_cv(self) -> float: return float(self._c.row_norm_cv)
     @property
     def weight_kurtosis(self) -> float: return float(self._c.weight_kurtosis)
+    @property
+    def score_gain(self) -> float: return float(self._c.score_gain)
 
     def free(self) -> None:
         if not self._freed:
@@ -280,7 +284,7 @@ class PopSieveLib:
         r_per_wave: int = 2,
         max_words: int = 0,
         energy_mode: str = "dynamic_x",
-        clip_sigma: float = 3.0,
+        clip_sigma: float = 0.0,
         micro_batch: int = 8,
     ) -> np.ndarray:
         if r_per_wave <= 0:

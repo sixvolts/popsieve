@@ -149,7 +149,7 @@ def analyze_model(
     k_values: Sequence[int],
     seed: int,
     quick: bool,
-    use_hadamard: bool = False,
+    use_hadamard: bool = True,
 ) -> Dict:
     if not k_values or any(k <= 0 for k in k_values):
         raise ValueError(f"All k values must be >= 1, got {k_values}")
@@ -186,31 +186,32 @@ def analyze_model(
 
                 # Configure sweep grid: (weight_bits, act_bits, clip_sigma, energy_mode, max_words, r_per_wave)
                 n_words = idx_1b.n_words
-                w_cap = 80 if n_words > 80 else (n_words // 2 if n_words >= 32 else 0)
+                w_cap = 0 if use_hadamard else (80 if n_words > 80 else (n_words // 2 if n_words >= 32 else 0))
+                ab3_sig = 2.4 if use_hadamard else 3.0
                 ab4_sig = 4.0 if use_hadamard else 6.0
 
                 configs = []
                 if quick:
-                    configs.append((1, 3, 3.0, "full", 0, 2))
+                    configs.append((1, 3, ab3_sig, "full", 0, 2))
                     configs.append((1, 4, ab4_sig, "full", 0, 2))
                     if w_cap > 0:
-                        configs.append((1, 3, 3.0, "dynamic_x", w_cap, 2))
-                        configs.append((1, 3, 3.0, "static_w", w_cap, 2))
-                    configs.append((2, 3, 3.0, "full", 0, 2))
+                        configs.append((1, 3, ab3_sig, "dynamic_x", w_cap, 2))
+                        configs.append((1, 3, ab3_sig, "static_w", w_cap, 2))
+                    configs.append((2, 3, ab3_sig, "full", 0, 2))
                     configs.append((2, 4, ab4_sig, "full", 0, 2))
                     if w_cap > 0:
-                        configs.append((2, 3, 3.0, "dynamic_x", w_cap, 2))
+                        configs.append((2, 3, ab3_sig, "dynamic_x", w_cap, 2))
                 else:
                     for wb in (1, 2):
                         configs.append((wb, 2, 3.0, "full", 0, 2))
-                        configs.append((wb, 3, 3.0, "full", 0, 2))
+                        configs.append((wb, 3, ab3_sig, "full", 0, 2))
                         configs.append((wb, 4, ab4_sig, "full", 0, 2))
-                        configs.append((wb, 3, 3.0, "full", 0, 1))
+                        configs.append((wb, 3, ab3_sig, "full", 0, 1))
                         if w_cap > 0:
-                            configs.append((wb, 3, 3.0, "dynamic_x", w_cap, 2))
+                            configs.append((wb, 3, ab3_sig, "dynamic_x", w_cap, 2))
                             configs.append((wb, 4, ab4_sig, "dynamic_x", w_cap, 2))
-                            configs.append((wb, 3, 3.0, "static_w", w_cap, 2))
-                            configs.append((wb, 3, 3.0, "hybrid", w_cap, 2))
+                            configs.append((wb, 3, ab3_sig, "static_w", w_cap, 2))
+                            configs.append((wb, 3, ab3_sig, "hybrid", w_cap, 2))
 
                 sweep_rows: List[SweepRow] = []
                 for wb, ab, csig, emode, mw, rpw in configs:
@@ -326,7 +327,8 @@ def _print_report(res: Dict, k_values: Sequence[int]) -> None:
     print(f"| Config (W/A@sig/Mode)    | K_eff | r | M (%)         | {k_hdr} | Step MiB | Head BW | Step Est |")
     print(f"| ------------------------ | ----: | -: | ------------: | " + " | ".join("-----:" for _ in k_values) + " | -------: | ------: | -------: |")
     for row in res["sweep"]:
-        cfg = f"{row['weight_bits']}b/{row['act_bits']}b@{row['clip_sigma']:.0f}s/{row['energy_mode']}"
+        sig_s = f"{row['clip_sigma']:.1f}".rstrip("0").rstrip(".")
+        cfg = f"{row['weight_bits']}b/{row['act_bits']}b@{sig_s}s/{row['energy_mode']}"
         k_cols = " | ".join(f"{100.0 * row['recalls'].get(k, 0.0):5.1f}%" for k in k_values)
         m_str = f"{row['candidates_m']} ({row['shortlist_pct']:.2f}%)"
         print(
@@ -378,8 +380,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Number of queries (default: 24 for synthetic probes, all rows for --activations)")
     ap.add_argument("--k", type=int, nargs="+", default=[1, 10, 16, 40], help="Top-k values for recall@k")
     ap.add_argument("--seed", type=int, default=42, help="PRNG seed for synthetic probes")
-    ap.add_argument("--hadamard", action="store_true",
-                    help="Enable orthogonal Walsh-Hadamard rotation on W and X before bitpacking")
+    ap.add_argument("--hadamard", dest="hadamard", action="store_true", default=True,
+                    help="Enable orthogonal Walsh-Hadamard rotation on W and X before bitpacking (default: on)")
+    ap.add_argument("--no-hadamard", dest="hadamard", action="store_false",
+                    help="Disable Walsh-Hadamard rotation (use unrotated coordinates + dynamic word truncation)")
     ap.add_argument("--quick", action="store_true", help="Run compact sweep (5-6 key configs per model)")
     ap.add_argument("--json", type=Path, default=None, help="Write full structured JSON report to path")
     ap.add_argument("--lib", type=Path, default=None, help="Path to libpopsieve shared library")

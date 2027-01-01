@@ -129,3 +129,48 @@ Both MI100 forks now include PopSieve Hadamard (`LLAMA_MTP_HADAMARD=1`, defaulti
    - **Graph reuse & capture:** `llm_graph_params::allow_reuse` tracks both `mtp_sign_table` and `mtp_hadamard_meta` (`16 KiB` for `K=4096`, 1-round `block=4096` FWHT); zero runtime allocations during HIP graph capture.
    - **Tier 1 + Tier 2 gate:** 5/5 stages PASS (including `K=4096` & `K=5632` Hadamard parity tests; note `Q4_K` MMQ `Q8_1`-quantized reference vs exact FP32 gather can differ by `~0.14%` on large outlier dot products, so relative+abs tolerance is recommended for `Q4_K` parity tests).
    - **Tier 3 10-GPU canary:** PASS — greedy exact match (`23.2` cold / `48.9 t/s` warm), 2-stream burst (`37.7 agg t/s`), 6-stream burst (`92.0 agg t/s`), `7,322`-tok checkpoint (`2,090 t/s` prefill, `11`-tok reuse, `97` `nh` VMAs), zero fatal/trap/overlap/stall logs.
+
+---
+
+## 6. MI100 Wave64 Optimization Pass (`kR=6` + 3-Acc `v_bcnt` + Stateless Involution + Fused `prep_nxb`)
+
+A deeper kernel and algorithmic audit revealed that MI100 `N=6` Stage 1 (`881.2 µs` on NemoChonk) was **VALU-bound** rather than HBM-bound: `N=6` fell into `kR=8` (+25% wasted work) and used a single shift-add accumulator (`~10–11` VALU ops) instead of 3 separate accumulators that LLVM fuses into `v_bcnt_u32_b32` (`6` VALU ops). In addition, `mtp_hadamard_meta` could be eliminated entirely via stateless `fmix32` signs + the in-place involution `P(b,i) = ((i - b) mod n_blks, i)`, and FWHT + RMS + 3-bit @ `2.4σ` bit-slicing could be fused into a single prep op (`ggml_internal_mtp_prep_hadamard_nxb`).
+
+### Kernel Hygiene (`gfx908`)
+- `mtp_prep_hadamard_nxb_kernel`: **20 VGPR / 54 SGPR / 0 spills** (lane-offset bank-conflict-free bit-slicing, `ldexpf(1.0f, ±80)` overflow/underflow guard, `1×K` LDS).
+- `mtp_sign_bitslice3_wavetop_kernel<kR=6, r=2, prequant=true>`: **94 VGPR / 57 SGPR / 0 spills** (disassembly verified **72 fused `v_bcnt_u32_b32`**, fits 2 blocks/CU).
+- **0 VGPR/SGPR spills** across all `155/155` GLM-5.3 `mtp-shortlist.cu.o` kernels and all new NemoChonk PopSieve kernels (`0` VGPR spills across all `202/202` NemoChonk `mtp-shortlist.cu.o` kernels).
+
+### GPU-1 Microbenchmark Results (MI100, Real `Q8_0` MTP Heads, `60` Aligned + 12× Outlier Probes)
+
+| Model / Config | `N=1` S1(+prep) / Total | `N=6` S1(+prep) / Total | `R@1` | `R@10` | `R@16` | `R@40` |
+|---|---:|---:|---:|---:|---:|---:|
+| **NemoChonk** `[5632, 262144]` (`full_mul_mat`: `2048` / `1904 µs`) | | | | | | |
+| `raw_dyn_r2` (drops 55% of `K`) | `150.6` / `201.2 µs` | `496.1` / `651.6 µs` | 98.3% | 98.2% | 97.8% | 96.1% |
+| `had_full_r2` *(v1, `kR=8` F32)* | — / `327.6 µs` | — / `881.2 µs` | 100.0% | 99.8% | 99.9% | 99.8% |
+| **`had_preq_full_r2` *(v2 default, `2.4σ`)*** | **`271.0` / `306.8 µs`** | **`502.7` / `654.1 µs` (-227 µs, 1.35×)** | **100.0%** | **99.8%** | **99.9%** | **99.9%** |
+| `had_preq_full_r1` | `258.9` / `296.9 µs` | `488.8` / `575.0 µs` | 100.0% | 98.2% | 97.9% | 96.1% |
+| **GLM-5.3** `[4096, 154880]` (`full_mul_mat`: `1192` / `984 µs`) | | | | | | |
+| `raw_dyn_r2` | `120.2` / `155.5 µs` | `305.0` / `405.8 µs` | 100.0% | 100.0% | 99.9% | 99.5% |
+| `had_f32_full_r2` *(F32 path)* | `147.7` / `184.0 µs` | `312.0` / `414.5 µs` | 100.0% | 100.0% | 99.9% | 99.6% |
+| **`had_preq_full_r2` *(v2 default, `2.4σ`)*** | **`143.4` / `176.2 µs`** | **`235.6` / `335.5 µs` (-79 µs vs F32, -70 µs vs raw)** | **100.0%** | **100.0%** | **99.9%** | **99.7%** |
+| `had_preq_full_r1` | `136.9` / `171.7 µs` | `227.2` / `280.9 µs` | 100.0% | 99.3% | 98.5% | 95.9% |
+
+---
+
+## 7. Two-Pass Row-Major Early-Exit Experiment (MI100, `f = 0.50`)
+
+Because Hadamard rotation equalizes energy across all `K` words, static/dynamic word truncation drops signal, but a **conservative two-pass early exit** splits the rotated sign table into word-major Phase 1 (`[n_w1, V_pad]`, `f = 0.50`) + **row-major** Phase 2 (`[V_pad, n_w2]`). Phase 1 scores all 256 rows/wave over the first half of `K`, compacts survivors above wave-local `mean + z·std` via Wave64 `__ballot` into LDS, and runs 16-lane cooperative `uint4` row-major Phase 2 ONLY for survivors:
+
+| Model / Config | `N=1` Stage 1 | `N=6` Stage 1 | Survival % | `R@1 / R@10 / R@16 / R@40` |
+|---|---:|---:|---:|---|
+| **NemoChonk** (`W1=88, W2=88`) | | | | |
+| `full_k_baseline` | `187.3 µs` | **`490.2 µs`** | `100.0%` | `100.0 / 99.8 / 99.9 / 99.9%` |
+| `2pass_p25 (z=0.67)` | **`119.4 µs` (1.57×)** | `598.5 µs` | `25.4%` | `100.0 / 99.8 / 99.9 / 99.9%` *(0.0% loss)* |
+| `2pass_p15 (z=1.04)` | **`106.3 µs` (1.76×)** | **`468.0 µs` (1.05×)** | `12.2%` | `100.0 / 99.8 / 99.9 / 99.9%` *(0.0% loss)* |
+| **GLM-5.3** (`W1=64, W2=64`) | | | | |
+| `full_k_baseline` | `81.3 µs` | **`237.4 µs`** | `100.0%` | `100.0 / 100.0 / 99.9 / 99.6%` |
+| `2pass_p25 (z=0.67)` | **`66.5 µs` (1.22×)** | `260.4 µs` | `25.0%` | `100.0 / 100.0 / 99.9 / 99.6%` *(0.0% loss)* |
+| `2pass_p15 (z=1.04)` | **`59.2 µs` (1.37×)** | **`217.7 µs` (1.09×)** | `13.1%` | `100.0 / 100.0 / 99.9 / 99.6%` *(0.0% loss)* |
+
+**Key takeaway:** Row-major Phase-2 early exit yields a clean **1.37–1.76× Stage-1 speedup at `N=1`** with **0.0% recall loss** down to `p_keep = 12%`, whereas at `N=6` per-query Phase 2 loses batch weight reuse unless `N × p_keep < 1` (`p_keep < 16.7%`). Full-`K` word-major remains optimal for multi-stream batches (`N >= 4`), while two-pass early exit is an attractive optional `N <= 2` fast path.

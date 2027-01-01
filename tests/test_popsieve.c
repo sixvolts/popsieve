@@ -722,6 +722,103 @@ static int test_hadamard_rotation(void) {
     return 0;
 }
 
+/* Test 7: Recommended config/params, empirical score_gain, calibrated joint shortlist, & extreme-scale FWHT */
+static int test_calibration_and_recommendations(void) {
+    /* Recommended helpers */
+    popsieve_config rcfg = popsieve_recommended_config();
+    CHECK(rcfg.use_hadamard == 1, "recommended_config enables Hadamard");
+
+    const int32_t V = 1024, K = 384, R = 128, N = 8;
+    float * Wb   = (float *)malloc((size_t)V * (size_t)K * sizeof(float));
+    float * Wd   = (float *)malloc((size_t)V * (size_t)R * sizeof(float));
+    float * X    = (float *)malloc((size_t)N * (size_t)K * sizeof(float));
+    float * H    = (float *)malloc((size_t)N * (size_t)R * sizeof(float));
+    float * bias = (float *)malloc((size_t)V * sizeof(float));
+    CHECK(Wb && Wd && X && H && bias, "alloc calib test");
+
+    for (int32_t i = 0; i < V * K; ++i) Wb[i] = rng_normal() * 0.35f;
+    for (int32_t i = 0; i < V * R; ++i) Wd[i] = rng_normal() * 0.35f;
+    for (int32_t v = 0; v < V; ++v) bias[v] = rng_normal() * 1.5f;
+
+    for (int32_t n = 0; n < N; ++n) {
+        int32_t tok = (int32_t)(rng_u32() % (uint32_t)V);
+        for (int32_t j = 0; j < K; ++j) X[n * K + j] = Wb[tok * K + j] * 0.5f + rng_normal() * 0.25f;
+        for (int32_t j = 0; j < R; ++j) H[n * R + j] = Wd[tok * R + j] * 0.6f + rng_normal() * 0.25f;
+    }
+
+    popsieve_tensor tWb = { Wb, POPSIEVE_DTYPE_F32, V, K, 0 };
+    popsieve_tensor tWd = { Wd, POPSIEVE_DTYPE_F32, V, R, 0 };
+    popsieve_tensor tX  = { X,  POPSIEVE_DTYPE_F32, N, K, 0 };
+    popsieve_tensor tH  = { H,  POPSIEVE_DTYPE_F32, N, R, 0 };
+
+    popsieve_config cfg_b = popsieve_recommended_config();
+    cfg_b.weight_bits = 1;
+    popsieve_config cfg_d = popsieve_default_config();
+    cfg_d.weight_bits = 2;
+
+    popsieve_index idx_b, idx_d;
+    CHECK(popsieve_build_index(&tWb, &cfg_b, &idx_b) == POPSIEVE_OK, "build 1b had base");
+    CHECK(popsieve_build_index(&tWd, &cfg_d, &idx_d) == POPSIEVE_OK, "build 2b delta");
+    /* Gaussian 1b gain ~= pi/2 (~1.57), 2b gain ~= 1.15-1.20 */
+    CHECK(idx_b.score_gain > 1.40f && idx_b.score_gain < 1.75f, "1b empirical score_gain near pi/2");
+    CHECK(idx_d.score_gain > 1.05f && idx_d.score_gain < 1.30f, "2b empirical score_gain near 1.15");
+
+    popsieve_shortlist_params rp = popsieve_recommended_shortlist_params(&idx_b);
+    CHECK(rp.energy_mode == POPSIEVE_ENERGY_FULL && fabsf(rp.clip_sigma - 2.4f) < 1e-5f,
+          "recommended params select FULL + 2.4sigma for Hadamard");
+
+    /* Extreme-magnitude FWHT overflow/underflow safety (1e37f and 1e-34f) */
+    float * x_ext = (float *)malloc((size_t)2 * (size_t)K * sizeof(float));
+    float * y_ext = (float *)malloc((size_t)2 * (size_t)K * sizeof(float));
+    CHECK(x_ext && y_ext, "alloc extreme");
+    for (int32_t j = 0; j < K; ++j) {
+        x_ext[j]     = ((j & 1) ? 1.0f : -1.0f) * 1e37f;
+        x_ext[K + j] = ((j & 1) ? 1.0f : -1.0f) * 1e-34f;
+    }
+    CHECK(popsieve_hadamard_apply(&idx_b, x_ext, y_ext, 2) == POPSIEVE_OK, "hadamard extreme scale");
+    for (int32_t j = 0; j < 2 * K; ++j) {
+        CHECK(isfinite(y_ext[j]), "hadamard extreme output finite");
+    }
+    free(x_ext); free(y_ext);
+
+    /* Calibrated joint shortlist */
+    float * approx_f32 = (float *)malloc((size_t)N * (size_t)idx_b.V_pad * sizeof(float));
+    float * bias_perm  = (float *)malloc((size_t)idx_d.V_pad * sizeof(float));
+    int32_t M = 2 * idx_d.n_waves;
+    int32_t * cids = (int32_t *)malloc((size_t)N * (size_t)M * sizeof(int32_t));
+    CHECK(approx_f32 && bias_perm && cids, "alloc calib joint");
+    CHECK(popsieve_permute_bias(&idx_d, bias, bias_perm) == POPSIEVE_OK, "permute bias");
+    popsieve_tensor t_approx = { approx_f32, POPSIEVE_DTYPE_F32, N, idx_b.V_pad, 0 };
+    popsieve_tensor t_cids   = { cids, POPSIEVE_DTYPE_I32, N, M, 0 };
+    CHECK(popsieve_base_approx(&idx_b, &tX, 3, 2.4f, &t_approx, NULL) == POPSIEVE_OK, "base_approx 2.4s");
+    popsieve_shortlist_params jp = popsieve_default_shortlist_params();
+    jp.r_per_wave = 2;
+    CHECK(popsieve_joint_shortlist_calibrated(&t_approx, &idx_b, &idx_d, &tH, bias_perm, &jp, &t_cids, NULL) == POPSIEVE_OK,
+          "joint_shortlist_calibrated");
+
+    popsieve_epilog ep = { bias, 1.0f, 0.0f };
+    float got_l[8]; int32_t got_i[8];
+    popsieve_tensor t_gl = { got_l, POPSIEVE_DTYPE_F32, N, 1, 0 };
+    popsieve_tensor t_gi = { got_i, POPSIEVE_DTYPE_I32, N, 1, 0 };
+    CHECK(popsieve_joint_gather_rerank(&tWb, &tX, &tWd, &tH, &t_cids, NULL, 1, &ep, &t_gl, &t_gi, NULL) == POPSIEVE_OK, "calib rerank");
+    for (int32_t n = 0; n < N; ++n) {
+        float best_s = -INFINITY; int32_t best_id = -1;
+        for (int32_t v = 0; v < V; ++v) {
+            float z = bias[v];
+            for (int32_t j = 0; j < K; ++j) z += Wb[v * K + j] * X[n * K + j];
+            for (int32_t j = 0; j < R; ++j) z += Wd[v * R + j] * H[n * R + j];
+            if (z > best_s) { best_s = z; best_id = v; }
+        }
+        CHECK(got_i[n] == best_id, "calibrated joint top-1 exact hit");
+    }
+
+    free(cids); free(bias_perm); free(approx_f32);
+    popsieve_free_index(&idx_b); popsieve_free_index(&idx_d);
+    free(Wb); free(Wd); free(X); free(H); free(bias);
+    printf("PASS: test_calibration_and_recommendations (score_gain, 2.4sigma, calibrated joint, 1e37f/1e-34f FWHT)\n");
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_bitwise_exactness();
@@ -730,6 +827,7 @@ int main(void) {
     rc |= test_joint_additive_head();
     rc |= test_edge_cases_and_validation();
     rc |= test_hadamard_rotation();
+    rc |= test_calibration_and_recommendations();
     if (rc == 0) {
         printf("\nALL POPSIEVE C99 TESTS PASSED!\n");
     }

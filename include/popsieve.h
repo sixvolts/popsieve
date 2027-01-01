@@ -72,7 +72,7 @@ typedef struct popsieve_shortlist_params {
     int32_t            r_per_wave;  /* Top-r candidates kept per wave (1..16); 0 -> 2 */
     int32_t            max_words;   /* Active 32-dim word cap (0 = all words) */
     popsieve_energy_mode energy_mode; /* Word selection policy when max_words > 0 */
-    float              clip_sigma;  /* Activation clip multiplier * rms; <=0 -> 3.0f */
+    float              clip_sigma;  /* Activation clip multiplier * rms; <=0 -> 2.4f (3b Hadamard) or 3.0f */
     int32_t            micro_batch; /* Dynamic energy chunk size; <=0 -> 8 */
 } popsieve_shortlist_params;
 
@@ -112,20 +112,24 @@ typedef struct popsieve_index {
     /* Optional orthogonal Walsh-Hadamard rotation (NULL when use_hadamard == 0) */
     int32_t   use_hadamard;
     int32_t   hadamard_block;     /* Largest power-of-2 dividing K */
-    int32_t   hadamard_two_round; /* 1 when hadamard_block < K (2-round block-Hadamard + perm) */
+    int32_t   hadamard_two_round; /* 1 when hadamard_block < K (2-round block-Hadamard + involution) */
+    uint64_t  hadamard_seed;      /* Resolved deterministic seed for stateless fmix32 signs */
     float   * hadamard_d1;        /* [K] +/-1 signs for round 1 */
-    int32_t * hadamard_perm;      /* [K] inter-round permutation (NULL if single-round) */
+    int32_t * hadamard_perm;      /* [K] inter-round involution P(b,i)=((i-b)%n_blks,i) (NULL if 1-round) */
     float   * hadamard_d2;        /* [K] +/-1 signs for round 2 (NULL if single-round) */
 
-    /* Diagnostics computed during index build */
+    /* Diagnostics & calibration computed during index build */
     float row_norm_mean;   /* Mean of per-row L1 mean magnitude */
     float row_norm_cv;     /* Coefficient of variation (std / mean) of per-row L1 magnitude */
     float weight_kurtosis; /* Sample excess kurtosis (0 = Gaussian, >0 = heavy-tailed/outliers) */
+    float score_gain;      /* Empirical unbiased logit gain sum(||w||^2) / sum(w_hat . w) (~1.57 1b, ~1.17 2b) */
 } popsieve_index;
 
 /* Helpers */
 POPSIEVE_API popsieve_config           popsieve_default_config(void);
+POPSIEVE_API popsieve_config           popsieve_recommended_config(void);
 POPSIEVE_API popsieve_shortlist_params popsieve_default_shortlist_params(void);
+POPSIEVE_API popsieve_shortlist_params popsieve_recommended_shortlist_params(const popsieve_index * index);
 POPSIEVE_API size_t                  popsieve_row_bytes(popsieve_dtype dtype, int32_t cols);
 POPSIEVE_API const char            * popsieve_dtype_name(popsieve_dtype dtype);
 POPSIEVE_API const char            * popsieve_status_str(popsieve_status status);
@@ -193,6 +197,20 @@ POPSIEVE_API popsieve_status popsieve_gather_rerank(
  */
 POPSIEVE_API popsieve_status popsieve_joint_shortlist(
     const popsieve_tensor           * approx_base,
+    const popsieve_index            * delta_index,
+    const popsieve_tensor           * H,
+    const float                   * bias_perm,
+    const popsieve_shortlist_params * params,
+    popsieve_tensor                 * out_ids,
+    void                          * stream);
+
+/* 4a. Gain-calibrated joint additive head shortlist:
+ *     Applies unbiased empirical score_gain from base_index (~1.57x for 1b) and delta_index
+ *     (~1.17x for 2b) so base_z, delta_z, and exact F32 bias_perm sum on the same logit scale.
+ */
+POPSIEVE_API popsieve_status popsieve_joint_shortlist_calibrated(
+    const popsieve_tensor           * approx_base,
+    const popsieve_index            * base_index,
     const popsieve_index            * delta_index,
     const popsieve_tensor           * H,
     const float                   * bias_perm,

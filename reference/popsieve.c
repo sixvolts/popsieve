@@ -123,12 +123,16 @@ static int popsieve_cmp_i32_asc(const void * a, const void * b) {
     return (ia < ib) ? -1 : (ia > ib ? 1 : 0);
 }
 
-/* Deterministic SplitMix64 PRNG for cross-backend reproducible Hadamard signs/permutations */
-static inline uint64_t popsieve_splitmix64(uint64_t * state) {
-    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
+/* Stateless MurmurHash3 fmix32 Rademacher +/-1 signs for cross-backend reproducible FWHT */
+static inline float popsieve_hadamard_sign(uint64_t seed, int32_t round, int32_t j) {
+    uint32_t s_mix = (round == 0) ? (uint32_t)(seed & 0xFFFFFFFFu) : (uint32_t)(seed >> 32);
+    uint32_t h = (uint32_t)j ^ s_mix ^ (round == 0 ? 0x504F5053u : 0x49455645u);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return (h & 1u) ? 1.0f : -1.0f;
 }
 
 static void popsieve_fwht_blocks_inplace(float * row, int32_t K, int32_t block) {
@@ -137,22 +141,27 @@ static void popsieve_fwht_blocks_inplace(float * row, int32_t K, int32_t block) 
         float * x = row + base;
         for (int32_t h = 1; h < block; h <<= 1) {
             int32_t step = h << 1;
+            int32_t is_last = (h == (block >> 1));
             for (int32_t i = 0; i < block; i += step) {
                 for (int32_t j = i; j < i + h; ++j) {
                     float u = x[j];
                     float v = x[j + h];
-                    x[j]     = u + v;
-                    x[j + h] = u - v;
+                    if (is_last) {
+                        x[j]     = (u + v) * inv_sqrt;
+                        x[j + h] = (u - v) * inv_sqrt;
+                    } else {
+                        x[j]     = u + v;
+                        x[j + h] = u - v;
+                    }
                 }
             }
-        }
-        for (int32_t i = 0; i < block; ++i) {
-            x[i] *= inv_sqrt;
         }
     }
 }
 
-/* Rotate one F32 row [K] using index's orthogonal Hadamard metadata; tmp must hold K floats if two_round */
+/* Rotate one F32 row [K] using index's orthogonal Hadamard metadata; tmp must hold K floats if two_round.
+ * Applies exact power-of-2 ldexpf(1.0f, +/-80) scaling for extreme magnitudes to prevent butterfly overflow/underflow.
+ */
 static void popsieve_hadamard_row(
     const float   * in_row,
     float         * out_row,
@@ -163,8 +172,37 @@ static void popsieve_hadamard_row(
     const float   * d1,
     const int32_t * perm,
     const float   * d2) {
+    float max_abs = 0.0f;
+    int   has_bad = 0;
     for (int32_t j = 0; j < K; ++j) {
-        out_row[j] = in_row[j] * d1[j];
+        float v = in_row[j];
+        if (!isfinite(v)) {
+            has_bad = 1;
+        } else {
+            float a = fabsf(v);
+            if (a > max_abs) max_abs = a;
+        }
+    }
+    if (has_bad) {
+        for (int32_t j = 0; j < K; ++j) out_row[j] = NAN;
+        return;
+    }
+    if (!(max_abs > 0.0f)) {
+        for (int32_t j = 0; j < K; ++j) out_row[j] = 0.0f;
+        return;
+    }
+    float scale_dn = 1.0f;
+    float scale_up = 1.0f;
+    if (max_abs > 1e16f) {
+        scale_dn = ldexpf(1.0f, -80);
+        scale_up = ldexpf(1.0f,  80);
+    } else if (max_abs < 1e-16f) {
+        scale_dn = ldexpf(1.0f,  80);
+        scale_up = ldexpf(1.0f, -80);
+    }
+
+    for (int32_t j = 0; j < K; ++j) {
+        out_row[j] = (in_row[j] * scale_dn) * d1[j];
     }
     popsieve_fwht_blocks_inplace(out_row, K, block);
     if (two_round) {
@@ -172,7 +210,13 @@ static void popsieve_hadamard_row(
             tmp_row[j] = out_row[perm[j]] * d2[j];
         }
         popsieve_fwht_blocks_inplace(tmp_row, K, block);
-        memcpy(out_row, tmp_row, (size_t)K * sizeof(float));
+        for (int32_t j = 0; j < K; ++j) {
+            out_row[j] = tmp_row[j] * scale_up;
+        }
+    } else if (scale_up != 1.0f) {
+        for (int32_t j = 0; j < K; ++j) {
+            out_row[j] *= scale_up;
+        }
     }
 }
 
@@ -189,6 +233,12 @@ popsieve_config popsieve_default_config(void) {
     return cfg;
 }
 
+popsieve_config popsieve_recommended_config(void) {
+    popsieve_config cfg = popsieve_default_config();
+    cfg.use_hadamard = 1;
+    return cfg;
+}
+
 popsieve_shortlist_params popsieve_default_shortlist_params(void) {
     popsieve_shortlist_params p;
     p.act_bits    = 3;
@@ -197,6 +247,16 @@ popsieve_shortlist_params popsieve_default_shortlist_params(void) {
     p.energy_mode = POPSIEVE_ENERGY_DYNAMIC_X;
     p.clip_sigma  = 3.0f;
     p.micro_batch = 8;
+    return p;
+}
+
+popsieve_shortlist_params popsieve_recommended_shortlist_params(const popsieve_index * index) {
+    popsieve_shortlist_params p = popsieve_default_shortlist_params();
+    if (index && index->use_hadamard) {
+        p.energy_mode = POPSIEVE_ENERGY_FULL;
+        p.max_words   = 0;
+        p.clip_sigma  = 2.4f;
+    }
     return p;
 }
 
@@ -281,32 +341,35 @@ popsieve_status popsieve_build_index(
 
     memset(out_index, 0, sizeof(*out_index));
 
+    uint64_t  h_seed = 0;
     float   * h_d1   = NULL;
     int32_t * h_perm = NULL;
     float   * h_d2   = NULL;
     if (cfg.use_hadamard) {
-        uint64_t prng = cfg.hadamard_seed ? cfg.hadamard_seed : 0x504F505349455645ULL;
+        h_seed = cfg.hadamard_seed ? cfg.hadamard_seed : 0x504F505349455645ULL;
         h_d1 = (float *)malloc((size_t)K * sizeof(float));
         if (!h_d1) return POPSIEVE_ERR_OOM;
         for (int32_t j = 0; j < K; ++j) {
-            h_d1[j] = (popsieve_splitmix64(&prng) & 1ULL) ? 1.0f : -1.0f;
+            h_d1[j] = popsieve_hadamard_sign(h_seed, 0, j);
         }
         if (h_two_round) {
+            const int32_t n_blks = K / h_block;
             h_perm = (int32_t *)malloc((size_t)K * sizeof(int32_t));
             h_d2   = (float *)malloc((size_t)K * sizeof(float));
             if (!h_perm || !h_d2) {
                 free(h_d1); free(h_perm); free(h_d2);
                 return POPSIEVE_ERR_OOM;
             }
-            for (int32_t j = 0; j < K; ++j) h_perm[j] = j;
-            for (int32_t i = K - 1; i > 0; --i) {
-                int32_t j = (int32_t)(popsieve_splitmix64(&prng) % (uint64_t)(i + 1));
-                int32_t t = h_perm[i];
-                h_perm[i] = h_perm[j];
-                h_perm[j] = t;
+            /* Exact in-place involution P(b, i) = ((i - b) mod n_blks, i) */
+            for (int32_t b = 0; b < n_blks; ++b) {
+                for (int32_t i = 0; i < h_block; ++i) {
+                    int32_t b2 = (i - b) % n_blks;
+                    if (b2 < 0) b2 += n_blks;
+                    h_perm[b * h_block + i] = b2 * h_block + i;
+                }
             }
             for (int32_t j = 0; j < K; ++j) {
-                h_d2[j] = (popsieve_splitmix64(&prng) & 1ULL) ? 1.0f : -1.0f;
+                h_d2[j] = popsieve_hadamard_sign(h_seed, 1, j);
             }
         }
     }
@@ -341,16 +404,17 @@ popsieve_status popsieve_build_index(
         return POPSIEVE_ERR_OOM;
     }
 
-    double sum_row_l1    = 0.0;
-    double sum_row_l1_sq = 0.0;
-    double sum_w1        = 0.0;
-    double sum_w2        = 0.0;
-    double sum_w3        = 0.0;
-    double sum_w4        = 0.0;
-    int    oom_flag      = 0;
+    double sum_row_l1     = 0.0;
+    double sum_row_l1_sq  = 0.0;
+    double sum_w1         = 0.0;
+    double sum_w2         = 0.0;
+    double sum_w3         = 0.0;
+    double sum_w4         = 0.0;
+    double sum_approx_dot = 0.0;
+    int    oom_flag       = 0;
 
 #ifdef _OPENMP
-#pragma omp parallel reduction(+:sum_row_l1, sum_row_l1_sq, sum_w1, sum_w2, sum_w3, sum_w4)
+#pragma omp parallel reduction(+:sum_row_l1, sum_row_l1_sq, sum_w1, sum_w2, sum_w3, sum_w4, sum_approx_dot)
 #endif
     {
         float  * row_f32  = (float *)malloc((size_t)K * sizeof(float));
@@ -413,9 +477,11 @@ popsieve_status popsieve_build_index(
                 if (cfg.weight_bits == 1) {
                     float alpha_v = (float)mean_abs;
                     sign_table[(size_t)n_words * (size_t)V_pad + slot] = popsieve_f32_to_u32(alpha_v);
+                    sum_approx_dot += (double)alpha_v * row_abs_sum;
                 } else {
                     float    tau_v  = cfg.two_bit_tau_ratio * (float)mean_abs;
                     uint32_t hi_cnt = 0u;
+                    double   hi_abs_sum = 0.0;
                     for (int32_t w = 0; w < n_words; ++w) {
                         int32_t j0 = w * 32;
                         int32_t j1 = j0 + 32;
@@ -426,6 +492,7 @@ popsieve_status popsieve_build_index(
                             if (isfinite(val) && fabsf(val) > tau_v) {
                                 h_word |= (1u << (uint32_t)(j - j0));
                                 hi_cnt++;
+                                hi_abs_sum += fabs((double)val);
                             }
                         }
                         mag_table[(size_t)w * (size_t)V_pad + slot] = h_word;
@@ -433,6 +500,7 @@ popsieve_status popsieve_build_index(
                     float beta_v = (float)(row_abs_sum / (double)((int64_t)K + 2 * (int64_t)hi_cnt));
                     sign_table[(size_t)n_words * (size_t)V_pad + slot] = popsieve_f32_to_u32(beta_v);
                     mag_table [(size_t)n_words * (size_t)V_pad + slot] = hi_cnt;
+                    sum_approx_dot += (double)beta_v * (row_abs_sum + 2.0 * hi_abs_sum);
                 }
             }
 
@@ -519,12 +587,15 @@ popsieve_status popsieve_build_index(
     out_index->use_hadamard       = cfg.use_hadamard;
     out_index->hadamard_block     = h_block;
     out_index->hadamard_two_round = h_two_round;
+    out_index->hadamard_seed      = h_seed;
     out_index->hadamard_d1        = h_d1;
     out_index->hadamard_perm      = h_perm;
     out_index->hadamard_d2        = h_d2;
     out_index->row_norm_mean      = (float)mean_l1;
     out_index->row_norm_cv        = row_norm_cv;
     out_index->weight_kurtosis    = kurtosis;
+    out_index->score_gain         = (sum_approx_dot > 1e-30 && isfinite(sum_w2 / sum_approx_dot))
+                                    ? (float)(sum_w2 / sum_approx_dot) : 1.0f;
 
     return POPSIEVE_OK;
 }
@@ -877,7 +948,9 @@ static popsieve_status popsieve_normalize_params(
     if (p.r_per_wave  == 0) p.r_per_wave  = 2;
     if (p.micro_batch <= 0) p.micro_batch = 8;
     if (!isfinite(p.clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
-    if (!(p.clip_sigma > 0.0f)) p.clip_sigma = 3.0f;
+    if (!(p.clip_sigma > 0.0f)) {
+        p.clip_sigma = (index->use_hadamard && p.act_bits == 3) ? 2.4f : 3.0f;
+    }
 
     if (p.act_bits < 1 || p.act_bits > 4) return POPSIEVE_ERR_INVALID_ARG;
     if (p.r_per_wave < 1 || p.r_per_wave > 16 || p.r_per_wave > index->tile_rows) {
@@ -1046,7 +1119,9 @@ popsieve_status popsieve_base_approx(
 
     if (act_bits == 0) act_bits = 3;
     if (!isfinite(clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
-    if (!(clip_sigma > 0.0f)) clip_sigma = 3.0f;
+    if (!(clip_sigma > 0.0f)) {
+        clip_sigma = (index->use_hadamard && act_bits == 3) ? 2.4f : 3.0f;
+    }
     if (act_bits < 1 || act_bits > 4) return POPSIEVE_ERR_INVALID_ARG;
     if (X->cols != index->K) return POPSIEVE_ERR_SHAPE;
     if (out_base->rows != X->rows || out_base->cols != index->V_pad) return POPSIEVE_ERR_SHAPE;
@@ -1117,9 +1192,11 @@ popsieve_status popsieve_base_approx(
 
 /* 4. Joint additive head shortlist */
 
-popsieve_status popsieve_joint_shortlist(
+static popsieve_status popsieve_joint_shortlist_impl(
     const popsieve_tensor           * approx_base,
+    float                             base_gain,
     const popsieve_index            * delta_index,
+    float                             delta_gain,
     const popsieve_tensor           * H,
     const float                   * bias_perm,
     const popsieve_shortlist_params * params_in,
@@ -1241,7 +1318,7 @@ popsieve_status popsieve_joint_shortlist(
                         delta_index, slot, h_inv, delta_h, params.act_bits,
                         active_words, n_active, k_eff, last_word_mask);
 
-                    float total_z = base_z + delta_z + (bias_perm ? bias_perm[slot] : 0.0f);
+                    float total_z = base_gain * base_z + delta_gain * delta_z + (bias_perm ? bias_perm[slot] : 0.0f);
                     popsieve_topk_insert(best_s, best_id, r, total_z, orig_row);
                 }
 
@@ -1261,6 +1338,39 @@ popsieve_status popsieve_joint_shortlist(
     free(chunk_we);
     free(active_words);
     return POPSIEVE_OK;
+}
+
+popsieve_status popsieve_joint_shortlist(
+    const popsieve_tensor           * approx_base,
+    const popsieve_index            * delta_index,
+    const popsieve_tensor           * H,
+    const float                   * bias_perm,
+    const popsieve_shortlist_params * params,
+    popsieve_tensor                 * out_ids,
+    void                          * stream) {
+    return popsieve_joint_shortlist_impl(
+        approx_base, 1.0f, delta_index, 1.0f, H, bias_perm, params, out_ids, stream);
+}
+
+popsieve_status popsieve_joint_shortlist_calibrated(
+    const popsieve_tensor           * approx_base,
+    const popsieve_index            * base_index,
+    const popsieve_index            * delta_index,
+    const popsieve_tensor           * H,
+    const float                   * bias_perm,
+    const popsieve_shortlist_params * params,
+    popsieve_tensor                 * out_ids,
+    void                          * stream) {
+    if (!base_index || !delta_index) return POPSIEVE_ERR_INVALID_ARG;
+    if (base_index->V_pad != delta_index->V_pad ||
+        base_index->tile_rows != delta_index->tile_rows ||
+        base_index->V_limit != delta_index->V_limit) {
+        return POPSIEVE_ERR_SHAPE;
+    }
+    float bg = (isfinite(base_index->score_gain)  && base_index->score_gain  > 0.0f) ? base_index->score_gain  : 1.0f;
+    float dg = (isfinite(delta_index->score_gain) && delta_index->score_gain > 0.0f) ? delta_index->score_gain : 1.0f;
+    return popsieve_joint_shortlist_impl(
+        approx_base, bg, delta_index, dg, H, bias_perm, params, out_ids, stream);
 }
 
 /* 3. Stage 2: Exact gather-GEMV rerank + per-row top-k */

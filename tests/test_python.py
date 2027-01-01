@@ -189,8 +189,8 @@ def test_gguf_safetensors_and_sharding() -> None:
             pass
 
         # 4. End-to-end analyzer on GGUF v2 (unrotated and native C Hadamard) and sharded Safetensors
-        res_g = analyze_model(lib, gguf_v2, None, None, "peaked", 8, [1, 10], 7, quick=True)
-        assert res_g["V"] == V and res_g["K"] == K and res_g["sweep"][0]["recalls"][1] == 1.0
+        res_g = analyze_model(lib, gguf_v2, None, None, "peaked", 8, [1, 10], 7, quick=True, use_hadamard=False)
+        assert res_g["V"] == V and res_g["K"] == K and res_g["use_hadamard"] is False and res_g["sweep"][0]["recalls"][1] == 1.0
 
         res_h = analyze_model(lib, gguf_v2, None, None, "peaked", 8, [1, 10], 7, quick=True, use_hadamard=True)
         assert res_h["V"] == V and res_h["K"] == K and res_h["use_hadamard"] is True

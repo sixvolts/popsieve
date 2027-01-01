@@ -313,6 +313,8 @@ popsieve_status popsieve_gather_rerank(
     void                * stream);
 
 // 4. Optional: Joint additive head shortlist (DSpark / residual Markov heads)
+//    Use popsieve_joint_shortlist_calibrated() to apply each index's empirical score_gain
+//    (~1.57x for 1-bit base, ~1.17x for 2-bit delta) so base + delta + exact F32 bias sum on the same logit scale.
 popsieve_status popsieve_joint_shortlist(
     const popsieve_tensor           * approx_base, // [N, V_pad] F16/F32 calibrated base scores (K_eff == K)
     const popsieve_index            * delta_index, // 1b/2b sign+mag table + hi_cnt + scales (aligned to V_pad)
@@ -322,6 +324,13 @@ popsieve_status popsieve_joint_shortlist(
     popsieve_tensor                 * out_ids,     // [N, M] I32 candidate token IDs
     void                          * stream);
 ```
+
+### Engineering Notes (MI100 / Wave64 & Stateless Rotation)
+- **Stateless involution FWHT:** Using MurmurHash3 `fmix32` signs and the exact in-place involution $P(b, i) = ((i - b) \bmod n_{\text{blks}}, i)$ eliminates rotation metadata VRAM (`0 B`), keeps LDS at $K \times 4\text{ B} + 32\text{ B}$ ($\le 32.1\text{ KiB}$ up to $K = 8192$), fuses $1/\sqrt{\text{block}}$ into the final butterfly, and guards extreme magnitudes via exact power-of-2 `ldexpf(1.0f, ±80)`.
+- **Tighter clip under Hadamard (`clip_sigma = 2.4`):** Once FWHT Gaussianizes activation coordinates, clipping 3-bit symmetric-odd quantization at $2.4\sigma$ instead of $3.0\sigma$ reduces activation quantization MSE by $\sim 21.9\%$ at zero runtime cost.
+- **Wave64 `kR = 6` + 3-accumulator `v_bcnt_u32_b32` fusion:** Keeping 3 separate popcount accumulators per `(row, query)` on CDNA/GCN Wave64 (`kR <= 6`) compiles directly to fused `v_bcnt_u32_b32` (`6` VALU ops instead of `10–11`) at `94` VGPRs / `0` spills (full 2 blocks/CU occupancy), cutting MI100 `N=6` latency on NemoChonk `[5632, 262144]` from `881 → 654 µs` (`1.35x`).
+- **Joint additive gain calibration:** Raw 1-bit (`mean(|w|)`) and 2-bit (`sum(|w|)/(K + 2·hi_cnt)`) estimates underestimate exact dot products by $\sim 2/\pi \approx 0.637\times$ and $\sim 0.861\times$ respectively relative to exact F32 `bias`. `popsieve_build_index` records the exact empirical multiplier `score_gain = sum(||w||^2) / sum(w_hat · w)` ($\sim 1.57\times$ 1-bit, $\sim 1.16\times$ 2-bit) so `popsieve_joint_shortlist_calibrated` aligns all additive terms on the same scale.
+- **Two-pass row-major early exit (`f = 0.50`):** Splitting the rotated table into word-major Phase 1 + row-major Phase 2 with Wave64 `__ballot` compaction delivers `1.37–1.76x` faster Stage 1 at `N=1` (`187 → 106 µs` on NemoChonk, `0.0%` recall loss down to `p_keep = 12%`), while full-`K` word-major remains faster at `N >= 4` due to batch weight reuse.
 
 ---
 
