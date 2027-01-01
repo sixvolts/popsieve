@@ -75,7 +75,7 @@ static int verify_parity(void) {
             popsieve_hip_index d_idx;
             PS_CHECK(popsieve_hip_upload_index(&h_idx, &d_idx));
 
-            for (int ab = 2; ab <= 4; ++ab) {
+            for (int ab = 1; ab <= 4; ++ab) {
                 for (int r = 1; r <= 2; ++r) {
                     for (size_t mi = 0; mi < 4; ++mi) {
                         popsieve_shortlist_params p = popsieve_default_shortlist_params();
@@ -306,27 +306,30 @@ static int verify_parity(void) {
                 popsieve_hip_index d_idx;
                 PS_CHECK(popsieve_hip_upload_index(&h_idx, &d_idx));
 
-                popsieve_shortlist_params p = popsieve_default_shortlist_params();
-                p.act_bits   = 4;
-                p.clip_sigma = 4.0f;
-                p.r_per_wave = 2;
-                int32_t M = 2 * h_idx.n_waves;
-                std::vector<int32_t> ref_ids((size_t)N * M), gpu_ids((size_t)N * M);
-                popsieve_tensor t_ref = { ref_ids.data(), POPSIEVE_DTYPE_I32, N, M, 0 };
-                PS_CHECK(popsieve_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
+                for (int ab_idx = 0; ab_idx < 4; ++ab_idx) {
+                    const int ab = ab_idx + 1;
+                    popsieve_shortlist_params p = popsieve_default_shortlist_params();
+                    p.act_bits   = ab;
+                    p.clip_sigma = (ab == 4) ? 4.0f : 0.0f; /* 0.0f exercises Hadamard defaults: 1b->3.0, 2b->1.96, 3b->2.4 */
+                    p.r_per_wave = 2;
+                    int32_t M = 2 * h_idx.n_waves;
+                    std::vector<int32_t> ref_ids((size_t)N * M), gpu_ids((size_t)N * M);
+                    popsieve_tensor t_ref = { ref_ids.data(), POPSIEVE_DTYPE_I32, N, M, 0 };
+                    PS_CHECK(popsieve_shortlist(&h_idx, &tX, &p, &t_ref, nullptr));
 
-                int32_t * d_cids = nullptr;
-                HIP_CHECK(hipMalloc(&d_cids, (size_t)N * M * sizeof(int32_t)));
-                PS_CHECK(popsieve_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
-                HIP_CHECK(hipMemcpy(gpu_ids.data(), d_cids, (size_t)N * M * sizeof(int32_t), hipMemcpyDeviceToHost));
-                for (size_t i = 0; i < ref_ids.size(); ++i) {
-                    if (ref_ids[i] != gpu_ids[i]) {
-                        fprintf(stderr, "HIP HADAMARD PARITY FAIL K=%d wb=%d idx=%zu: ref=%d gpu=%d\n",
-                                K, wb, i, ref_ids[i], gpu_ids[i]);
-                        return 1;
+                    int32_t * d_cids = nullptr;
+                    HIP_CHECK(hipMalloc(&d_cids, (size_t)N * M * sizeof(int32_t)));
+                    PS_CHECK(popsieve_hip_shortlist(&d_idx, d_X, N, &p, d_cids, nullptr));
+                    HIP_CHECK(hipMemcpy(gpu_ids.data(), d_cids, (size_t)N * M * sizeof(int32_t), hipMemcpyDeviceToHost));
+                    for (size_t i = 0; i < ref_ids.size(); ++i) {
+                        if (ref_ids[i] != gpu_ids[i]) {
+                            fprintf(stderr, "HIP HADAMARD PARITY FAIL K=%d wb=%d ab=%d idx=%zu: ref=%d gpu=%d\n",
+                                    K, wb, ab, i, ref_ids[i], gpu_ids[i]);
+                            return 1;
+                        }
                     }
+                    HIP_CHECK(hipFree(d_cids));
                 }
-                HIP_CHECK(hipFree(d_cids));
                 popsieve_hip_free_index(&d_idx);
                 if (ki == 1 && wb == 1) {
                     /* Negative validation tests: OOB perm and mismatched K/n_words must be rejected */
@@ -353,7 +356,7 @@ static int verify_parity(void) {
     }
 
     printf("PASS: HIP GPU Stage-1 & Stage-2 100%% bit-exact parity vs C99 reference "
-           "(1b/2b, 2..4b acts, full/dyn_x/static_w/hybrid, N=11, r=1..2, Q8_0/F32, OOB/zero/NaN/Inf, K=173/16384, Hadamard K=2048/2304)\n");
+           "(1b/2b, 1..4b acts, full/dyn_x/static_w/hybrid, N=11, r=1..2, Q8_0/F32, OOB/zero/NaN/Inf, K=173/16384, Hadamard K=2048/2304)\n");
     return 0;
 }
 
@@ -435,17 +438,19 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
 
     printf("\n=== HIP GPU Benchmark: %s [V=%d, K=%d, Q8_0=%.1f MiB, N=%d] ===\n",
            label, V, K, (double)q8_bytes / (1024.0 * 1024.0), N);
-    printf("| Config                  | S1 Bytes  | Stage 1 (us) | Stage 2 (us) | Total (us) | S1 Eff BW (GB/s) |\n");
-    printf("| ----------------------- | --------: | -----------: | -----------: | ---------: | ---------------: |\n");
+    printf("| Config                   | S1 Bytes  | Stage 1 (us) | Stage 2 (us) | Total (us) | S1 Eff BW (GB/s) |\n");
+    printf("| ------------------------ | --------: | -----------: | -----------: | ---------: | ---------------: |\n");
 
     struct { const char * name; const popsieve_hip_index * idx; int ab; float sig; int mw; } cfgs[] = {
-        { "1b / 3b@3s / full",       &d1,     3, 3.0f, 0 },
-        { "1b / 4b@6s / full",       &d1,     4, 6.0f, 0 },
-        { "1b-Had / 3b@3s / full",   &d1_had, 3, 3.0f, 0 },
-        { "1b-Had / 4b@4s / full",   &d1_had, 4, 4.0f, 0 },
-        { "1b / 3b@3s / 50% dyn_x",  &d1,     3, 3.0f, n_words / 2 },
-        { "2b / 4b@6s / 50% dyn_x",  &d2,     4, 6.0f, n_words / 2 },
-        { "2b / 4b@6s / full",       &d2,     4, 6.0f, 0 },
+        { "1b / 3b@3s / full",       &d1,     3, 3.0f,  0 },
+        { "1b / 4b@6s / full",       &d1,     4, 6.0f,  0 },
+        { "1b-Had / 1b / full",      &d1_had, 1, 3.0f,  0 },
+        { "1b-Had / 2b@1.96s / full",&d1_had, 2, 1.96f, 0 },
+        { "1b-Had / 3b@2.4s / full", &d1_had, 3, 2.4f,  0 },
+        { "1b-Had / 4b@4s / full",   &d1_had, 4, 4.0f,  0 },
+        { "1b / 3b@3s / 50% dyn_x",  &d1,     3, 3.0f,  n_words / 2 },
+        { "2b / 4b@6s / 50% dyn_x",  &d2,     4, 6.0f,  n_words / 2 },
+        { "2b / 4b@6s / full",       &d2,     4, 6.0f,  0 },
     };
 
     for (size_t ci = 0; ci < sizeof(cfgs)/sizeof(cfgs[0]); ++ci) {
@@ -482,7 +487,7 @@ static int bench_shape(const char * label, int32_t V, int32_t K, int32_t N, int 
         double bytes = (double)(aw + 1) * (double)V_pad * 4.0 * (cfgs[ci].idx->weight_bits == 2 ? 2.0 : 1.0);
         double gbs = (bytes / 1e9) / (s1_us / 1e6);
 
-        printf("| %-23s | %6.1f MiB | %12.1f | %12.1f | %10.1f | %16.1f |\n",
+        printf("| %-24s | %6.1f MiB | %12.1f | %12.1f | %10.1f | %16.1f |\n",
                cfgs[ci].name, bytes / (1024.0 * 1024.0), s1_us, s2_us, s1_us + s2_us, gbs);
     }
 

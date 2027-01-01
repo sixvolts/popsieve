@@ -174,3 +174,44 @@ Because Hadamard rotation equalizes energy across all `K` words, static/dynamic 
 | `2pass_p15 (z=1.04)` | **`59.2 µs` (1.37×)** | **`217.7 µs` (1.09×)** | `13.1%` | `100.0 / 100.0 / 99.9 / 99.6%` *(0.0% loss)* |
 
 **Key takeaway:** Row-major Phase-2 early exit yields a clean **1.37–1.76× Stage-1 speedup at `N=1`** with **0.0% recall loss** down to `p_keep = 12%`, whereas at `N=6` per-query Phase 2 loses batch weight reuse unless `N × p_keep < 1` (`p_keep < 16.7%`). Full-`K` word-major remains optimal for multi-stream batches (`N >= 4`), while two-pass early exit is an attractive optional `N <= 2` fast path.
+
+---
+
+## 8. Multi-Stream `N = 1..8` Follow-Up: Three Options Compared (`qmask` vs. `N`-Adaptive `3b/2b/1b` vs. Dual-Mode Split)
+
+To resolve the `N = 6` two-pass crossover (`N × p_keep > 1` breaks batch weight reuse), we prototyped and benchmarked three architectures head-to-head on MI100 (`gfx908`, GPU 1, **0 VGPR/SGPR spills**, `occupancy = 2`) under realistic hard-entropy probes (`w_main = 0.36`, 5-component mixture, `w_noise = 0.88`, `9×` channel outliers):
+
+1. **Option 1 (`qmask` shared-row union two-pass):** Phase 1 (`f = 0.50`) builds a per-row 6-bit query bitmask `qmask` across the batch and scores Phase 2 only for `(row, active_queries)` via `v_ffbl_b32` (`__ffs`).
+2. **Option 2 (`N`-Adaptive Activation Precision on existing word-major table — 0 extra VRAM, 0 layout change):**
+   - `N <= 2`: **`3-bit @ 2.40σ`** (HBM2e-bound; 3-bit is free and maximizes recall).
+   - `N >= 3`, probabilistic (`k_top > 1`): **`2-bit @ 1.96σ`** (optimal Gaussian Lloyd-Max uniform 2-bit clip; 64 acc VGPRs up to `kR = 8`, fused `v_bcnt_u32_b32`).
+   - `N >= 3`, pure greedy (`k_top == 1`): **`1-bit` XNOR-POPCNT** (32 acc VGPRs up to `kR = 8`, hits MI100 HBM2e roof).
+3. **Option 3 (Dual-mode split table):** Single `V_pad × n_words` budget split into `W1` word-major (`f ≈ 0.45–0.50`) + `W2` row-major (`N <= 2` runs two-pass early exit; `N >= 4` full-scans `W1` + `W2`).
+
+### Stage-1 (`Prep + Shortlist`) Latency on MI100 (GPU 1)
+
+| Shape | `N` | Baseline `3b@2.4σ` | Option 2 Prob (`3b→2b@1.96σ`) | Option 2 Greedy (`3b→1b`) | Option 3 Dual-Mode (`2b` at `N>=4`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **NemoChonk `[5632, 262144]`** | `1` | 233.3 µs | 226.7 µs (1.03×) | 226.7 µs (1.03×) | **149.5 µs (1.56×)** |
+| | `2` | 235.4 µs | 235.2 µs (1.00×) | 235.2 µs (1.00×) | **192.3 µs (1.22×)** |
+| | `4` | 378.5 µs | **250.9 µs (1.51×)** | **239.8 µs (1.58×)** | 422.1 µs (0.90× — slower!) |
+| | `6` | 531.5 µs | **386.4 µs (1.38×)** | **239.1 µs (2.22×)** | 482.9 µs (1.10×) |
+| | `8` | 595.9 µs | **459.2 µs (1.30×)** | **252.5 µs (2.36×)** | 655.4 µs (0.91× — slower!) |
+| **GLM-5.3 `[4096, 154880]`** | `1` | 116.3 µs | 112.6 µs (1.03×) | 112.6 µs (1.03×) | **81.6 µs (1.43×)** |
+| | `2` | 118.5 µs | 118.1 µs (1.00×) | 118.1 µs (1.00×) | **107.6 µs (1.10×)** |
+| | `4` | 158.4 µs | **128.3 µs (1.23×)** | **107.5 µs (1.47×)** | 202.0 µs (0.78× — slower!) |
+| | `6` | 239.3 µs | **159.6 µs (1.50×)** | **120.5 µs (1.99×)** | 269.8 µs (0.89× — slower!) |
+| | `8` | 315.4 µs | **202.9 µs (1.55×)** | **129.2 µs (2.44×)** | 347.3 µs (0.91× — slower!) |
+
+### Hard-Probe Recall (`R@1 / R@10 / R@16 / R@40`)
+
+| Shape | `3-bit @ 2.40σ` | `2-bit @ 1.96σ` | `1-bit` XNOR-POPCNT |
+| --- | ---: | ---: | ---: |
+| **NemoChonk `[5632, 262144]`** | `100.0 / 99.8 / 99.3 / 99.0%` | `100.0 / 99.2 / 99.0 / 98.8%` | `100.0 / 98.8 / 98.0 / 96.1%` |
+| **GLM-5.3 `[4096, 154880]`** | `100.0 / 99.8 / 99.7 / 97.8%` | `100.0 / 99.8 / 99.9 / 96.7%` | `100.0 / 98.3 / 97.9 / 91.1%` |
+
+### Key Architectural Takeaways
+1. **Opposite bottlenecks at `N <= 2` vs `N >= 4`:** At `N = 1..2`, Stage 1 is 100% HBM2e-bound (`3b`, `2b`, and `1b` take identical wall time within ~3% run-to-run jitter — keeping `3b @ 2.40σ` is free). At `N >= 4`, Stage 1 flips VALU-bound (`1.5×` at `N=4`, up to **`2.4×` at `N=6..8`** on `v_bcnt_u32_b32` throughput), so dropping from `3b → 2b @ 1.96σ` (probabilistic) or `1b` XNOR (pure greedy) delivers **`1.23–2.44×`** faster Stage 1 with zero VRAM overhead and zero table layout change.
+2. **Why Option 3 (row-major `W2` full-scan) loses at `N >= 4`:** In word-major layout, all 64 lanes of a wavefront read the **same** `s_nxb[w]` word via uniform scalar broadcast (0 LDS bank conflicts, zero inter-lane reductions). In row-major `W2`, sub-warp lanes process different `w` offsets of the same row, causing divergent per-lane VGPR LDS reads, extra horizontal `__shfl_down` reductions per `(row, query)`, and an extra `s_p1` LDS round-trip — regressing `N = 4..8` by **`+74` to `+196 µs`** relative to Option 2 `2b` across both shapes (`+97` to `+196 µs` on NemoChonk, `+74` to `+144 µs` on GLM-5.3).
+3. **Why Option 1 (`qmask`) loses to Option 2 at `N = 6`:** Even with `int16_t` Phase-1 accumulators (maintaining occupancy 2) and bitmask union reuse, the union of 6 independent `p_keep = 12–20%` survivors activates `1 - (1 - p)^6 = 54–74%` of rows, which is Pareto-dominated by Option 2's uniform word-major `2b`/`1b` sweep (`386.4 / 239.1 µs` on NemoChonk).
+4. **Production winner:** **Option 2 (`N`-adaptive `3b @ 2.40σ` / `2b @ 1.96σ` / `1b`)** — shipped in both `llama.cpp-nemochonk` and `glm53`, and exposed upstream via `popsieve_adaptive_shortlist_params(index, batch_n, greedy)` plus `act_bits = 1` HIP support and `1.96f` 2-bit Hadamard defaults.

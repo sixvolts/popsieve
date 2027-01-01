@@ -72,7 +72,7 @@ typedef struct popsieve_shortlist_params {
     int32_t            r_per_wave;  /* Top-r candidates kept per wave (1..16); 0 -> 2 */
     int32_t            max_words;   /* Active 32-dim word cap (0 = all words) */
     popsieve_energy_mode energy_mode; /* Word selection policy when max_words > 0 */
-    float              clip_sigma;  /* Activation clip multiplier * rms; <=0 -> 2.4f (3b Hadamard) or 3.0f */
+    float              clip_sigma;  /* Activation clip multiplier * rms; <=0 -> 1.96f (2b Had), 2.4f (3b Had), or 3.0f */
     int32_t            micro_batch; /* Dynamic energy chunk size; <=0 -> 8 */
 } popsieve_shortlist_params;
 
@@ -130,6 +130,10 @@ POPSIEVE_API popsieve_config           popsieve_default_config(void);
 POPSIEVE_API popsieve_config           popsieve_recommended_config(void);
 POPSIEVE_API popsieve_shortlist_params popsieve_default_shortlist_params(void);
 POPSIEVE_API popsieve_shortlist_params popsieve_recommended_shortlist_params(const popsieve_index * index);
+POPSIEVE_API popsieve_shortlist_params popsieve_adaptive_shortlist_params(
+    const popsieve_index * index,
+    int32_t                batch_n,
+    int32_t                greedy);
 POPSIEVE_API size_t                  popsieve_row_bytes(popsieve_dtype dtype, int32_t cols);
 POPSIEVE_API const char            * popsieve_dtype_name(popsieve_dtype dtype);
 POPSIEVE_API const char            * popsieve_status_str(popsieve_status status);

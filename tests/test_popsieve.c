@@ -767,6 +767,51 @@ static int test_calibration_and_recommendations(void) {
     CHECK(rp.energy_mode == POPSIEVE_ENERGY_FULL && fabsf(rp.clip_sigma - 2.4f) < 1e-5f,
           "recommended params select FULL + 2.4sigma for Hadamard");
 
+    /* N-adaptive activation precision helper (N<=2 -> 3b@2.4s, N>=3 prob -> 2b@1.96s, N>=3 greedy -> 1b) */
+    popsieve_shortlist_params ap1 = popsieve_adaptive_shortlist_params(&idx_b, 1, 0);
+    popsieve_shortlist_params ap2 = popsieve_adaptive_shortlist_params(&idx_b, 2, 1);
+    popsieve_shortlist_params ap0 = popsieve_adaptive_shortlist_params(&idx_b, 0, 1);
+    popsieve_shortlist_params ap_null = popsieve_adaptive_shortlist_params(NULL, 6, 1);
+    popsieve_shortlist_params ap6_prob = popsieve_adaptive_shortlist_params(&idx_b, 6, 0);
+    popsieve_shortlist_params ap6_grd  = popsieve_adaptive_shortlist_params(&idx_b, 6, 1);
+    popsieve_shortlist_params ap6_nohad = popsieve_adaptive_shortlist_params(&idx_d, 6, 1);
+    CHECK(ap1.act_bits == 3 && fabsf(ap1.clip_sigma - 2.4f) < 1e-5f && ap1.energy_mode == POPSIEVE_ENERGY_FULL,
+          "adaptive N=1 selects 3b@2.4s FULL");
+    CHECK(ap2.act_bits == 3 && fabsf(ap2.clip_sigma - 2.4f) < 1e-5f,
+          "adaptive N=2 greedy still selects 3b@2.4s (HBM-bound regime)");
+    CHECK(ap0.act_bits == 3 && fabsf(ap0.clip_sigma - 2.4f) < 1e-5f,
+          "adaptive N<=0 selects 3b@2.4s");
+    CHECK(ap_null.act_bits == 3 && fabsf(ap_null.clip_sigma - 3.0f) < 1e-5f && ap_null.energy_mode == POPSIEVE_ENERGY_DYNAMIC_X,
+          "adaptive NULL index returns default 3b DYNAMIC_X");
+    CHECK(ap6_prob.act_bits == 2 && fabsf(ap6_prob.clip_sigma - 1.96f) < 1e-5f && ap6_prob.energy_mode == POPSIEVE_ENERGY_FULL,
+          "adaptive N=6 prob selects 2b@1.96s FULL");
+    CHECK(ap6_grd.act_bits == 1 && fabsf(ap6_grd.clip_sigma - 3.0f) < 1e-5f && ap6_grd.energy_mode == POPSIEVE_ENERGY_FULL,
+          "adaptive N=6 greedy selects 1b FULL");
+    CHECK(ap6_nohad.act_bits == 3 && fabsf(ap6_nohad.clip_sigma - 3.0f) < 1e-5f && ap6_nohad.energy_mode == POPSIEVE_ENERGY_DYNAMIC_X,
+          "adaptive unrotated stays 3b DYNAMIC_X");
+
+    /* Verify clip_sigma<=0 defaults to 1.96f for 2-bit Hadamard in popsieve_shortlist & popsieve_base_approx */
+    {
+        int32_t M_b = 2 * idx_b.n_waves;
+        int32_t * ids_auto = (int32_t *)malloc((size_t)N * (size_t)M_b * sizeof(int32_t));
+        int32_t * ids_196  = (int32_t *)malloc((size_t)N * (size_t)M_b * sizeof(int32_t));
+        float * base_auto  = (float *)malloc((size_t)N * (size_t)idx_b.V_pad * sizeof(float));
+        float * base_196   = (float *)malloc((size_t)N * (size_t)idx_b.V_pad * sizeof(float));
+        CHECK(ids_auto && ids_196 && base_auto && base_196, "alloc 2b default clip check");
+        popsieve_tensor t_ia = { ids_auto, POPSIEVE_DTYPE_I32, N, M_b, 0 };
+        popsieve_tensor t_ie = { ids_196,  POPSIEVE_DTYPE_I32, N, M_b, 0 };
+        popsieve_tensor t_ba = { base_auto, POPSIEVE_DTYPE_F32, N, idx_b.V_pad, 0 };
+        popsieve_tensor t_be = { base_196,  POPSIEVE_DTYPE_F32, N, idx_b.V_pad, 0 };
+        popsieve_shortlist_params p2a = ap6_prob; p2a.clip_sigma = 0.0f;
+        CHECK(popsieve_shortlist(&idx_b, &tX, &p2a, &t_ia, NULL) == POPSIEVE_OK, "shortlist 2b auto clip");
+        CHECK(popsieve_shortlist(&idx_b, &tX, &ap6_prob, &t_ie, NULL) == POPSIEVE_OK, "shortlist 2b 1.96s");
+        CHECK(memcmp(ids_auto, ids_196, (size_t)N * (size_t)M_b * sizeof(int32_t)) == 0, "2b Had default clip == 1.96f");
+        CHECK(popsieve_base_approx(&idx_b, &tX, 2, 0.0f, &t_ba, NULL) == POPSIEVE_OK, "base_approx 2b auto clip");
+        CHECK(popsieve_base_approx(&idx_b, &tX, 2, 1.96f, &t_be, NULL) == POPSIEVE_OK, "base_approx 2b 1.96s");
+        CHECK(memcmp(base_auto, base_196, (size_t)N * (size_t)idx_b.V_pad * sizeof(float)) == 0, "base_approx 2b Had default clip == 1.96f");
+        free(ids_auto); free(ids_196); free(base_auto); free(base_196);
+    }
+
     /* Extreme-magnitude FWHT overflow/underflow safety (1e37f and 1e-34f) */
     float * x_ext = (float *)malloc((size_t)2 * (size_t)K * sizeof(float));
     float * y_ext = (float *)malloc((size_t)2 * (size_t)K * sizeof(float));

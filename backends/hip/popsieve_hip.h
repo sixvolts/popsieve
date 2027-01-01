@@ -51,7 +51,7 @@ popsieve_status popsieve_hip_upload_index(
 void popsieve_hip_free_index(popsieve_hip_index * dev_idx);
 
 /* Stage 1 on GPU (bit-exact with C99 popsieve_shortlist for tile_rows=256,
- * act_bits in 2..4, r_per_wave in 1..2, n_words <= 512 / K <= 16,384).
+ * act_bits in 1..4, r_per_wave in 1..2, n_words <= 512 / K <= 16,384).
  * d_X:       device [N, K] F32 activations
  * d_out_ids: device [N, r_per_wave * n_waves] I32 candidate IDs
  */

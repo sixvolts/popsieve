@@ -250,12 +250,37 @@ popsieve_shortlist_params popsieve_default_shortlist_params(void) {
     return p;
 }
 
+static float popsieve_default_clip_sigma(const popsieve_index * index, int32_t act_bits) {
+    if (index && index->use_hadamard) {
+        if (act_bits == 2) return 1.96f;
+        if (act_bits == 3) return 2.4f;
+    }
+    return 3.0f;
+}
+
 popsieve_shortlist_params popsieve_recommended_shortlist_params(const popsieve_index * index) {
     popsieve_shortlist_params p = popsieve_default_shortlist_params();
     if (index && index->use_hadamard) {
         p.energy_mode = POPSIEVE_ENERGY_FULL;
         p.max_words   = 0;
         p.clip_sigma  = 2.4f;
+    }
+    return p;
+}
+
+popsieve_shortlist_params popsieve_adaptive_shortlist_params(
+    const popsieve_index * index,
+    int32_t                batch_n,
+    int32_t                greedy) {
+    popsieve_shortlist_params p = popsieve_recommended_shortlist_params(index);
+    if (index && index->use_hadamard && batch_n >= 3) {
+        if (greedy) {
+            p.act_bits   = 1;
+            p.clip_sigma = 3.0f;
+        } else {
+            p.act_bits   = 2;
+            p.clip_sigma = 1.96f;
+        }
     }
     return p;
 }
@@ -949,7 +974,7 @@ static popsieve_status popsieve_normalize_params(
     if (p.micro_batch <= 0) p.micro_batch = 8;
     if (!isfinite(p.clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(p.clip_sigma > 0.0f)) {
-        p.clip_sigma = (index->use_hadamard && p.act_bits == 3) ? 2.4f : 3.0f;
+        p.clip_sigma = popsieve_default_clip_sigma(index, p.act_bits);
     }
 
     if (p.act_bits < 1 || p.act_bits > 4) return POPSIEVE_ERR_INVALID_ARG;
@@ -1120,7 +1145,7 @@ popsieve_status popsieve_base_approx(
     if (act_bits == 0) act_bits = 3;
     if (!isfinite(clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(clip_sigma > 0.0f)) {
-        clip_sigma = (index->use_hadamard && act_bits == 3) ? 2.4f : 3.0f;
+        clip_sigma = popsieve_default_clip_sigma(index, act_bits);
     }
     if (act_bits < 1 || act_bits > 4) return POPSIEVE_ERR_INVALID_ARG;
     if (X->cols != index->K) return POPSIEVE_ERR_SHAPE;

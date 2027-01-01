@@ -419,7 +419,8 @@ popsieve_status popsieve_shortlist_cpu_simd(
     if (params.micro_batch <= 0) params.micro_batch = 8;
     if (!isfinite(params.clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(params.clip_sigma > 0.0f)) {
-        params.clip_sigma = (index->use_hadamard && params.act_bits == 3) ? 2.4f : 3.0f;
+        params.clip_sigma = (index->use_hadamard && params.act_bits == 2) ? 1.96f
+                          : ((index->use_hadamard && params.act_bits == 3) ? 2.4f : 3.0f);
     }
     if (params.act_bits < 1 || params.act_bits > 4) return POPSIEVE_ERR_INVALID_ARG;
     if (params.r_per_wave < 1 || params.r_per_wave > 16 || params.r_per_wave > index->tile_rows) {

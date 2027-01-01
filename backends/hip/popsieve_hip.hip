@@ -472,8 +472,8 @@ __global__ void k_popsieve_select_words(
 }
 
 /* Kernel 2: Wave-native Stage-1 XOR+POPCNT shortlist with uint4 loads, kR specialization,
- * 3-accumulator fused v_bcnt_u32_b32 (1b x 3b), and barrier-free register __shfl_xor wave-top-r.
- * Bit-exact with C99 popsieve_shortlist across all 1b/2b, 2..4b acts, r=1..2, full/dyn/static/hybrid.
+ * per-bitplane accumulator fused v_bcnt_u32_b32 (1b x 1/2/3b), and barrier-free register __shfl_xor wave-top-r.
+ * Bit-exact with C99 popsieve_shortlist across all 1b/2b, 1..4b acts, r=1..2, full/dyn/static/hybrid.
  */
 template <int WEIGHT_BITS, int ACT_BITS, int kR, int kPerWave, bool kFullWords>
 __global__ __launch_bounds__(256, 2) void k_popsieve_shortlist_wave(
@@ -493,8 +493,10 @@ __global__ __launch_bounds__(256, 2) void k_popsieve_shortlist_wave(
     int32_t        * __restrict__ out_ids) {    /* [n_chunk, M] */
     constexpr int  kWavesPerBlk = 256 / POPSIEVE_DEV_WARP_SIZE;                      /* 4 on Wave64, 8 on Wave32 */
     constexpr int  kRowsPerThr  = POPSIEVE_HIP_TILE_ROWS / POPSIEVE_DEV_WARP_SIZE;   /* 4 on Wave64, 8 on Wave32 */
-    constexpr bool kUse3Acc     = (WEIGHT_BITS == 1) && (ACT_BITS == 3) &&
-                                  ((POPSIEVE_DEV_WARP_SIZE == 64) ? (kR <= 6) : (kR <= 2));
+    constexpr bool kUseSepAcc   = (WEIGHT_BITS == 1) && (
+                                      (ACT_BITS == 1) ||
+                                      (ACT_BITS == 2 && ((POPSIEVE_DEV_WARP_SIZE == 64) ? (kR <= 8) : (kR <= 4))) ||
+                                      (ACT_BITS == 3 && ((POPSIEVE_DEV_WARP_SIZE == 64) ? (kR <= 6) : (kR <= 2))));
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (POPSIEVE_DEV_WARP_SIZE - 1);
@@ -548,16 +550,17 @@ __global__ __launch_bounds__(256, 2) void k_popsieve_shortlist_wave(
     #pragma unroll
     for (int u = 0; u < kRowsPerThr; ++u) active_hi[u] = 0;
 
-    if constexpr (kUse3Acc) {
-        /* 3 separate accumulators compile directly to fused v_bcnt_u32_b32 on CDNA/RDNA */
-        uint32_t acc3[kRowsPerThr][kR][3];
+    if constexpr (kUseSepAcc) {
+        /* Separate per-bitplane accumulators compile directly to fused v_bcnt_u32_b32 on CDNA/RDNA */
+        uint32_t accp[kRowsPerThr][kR][ACT_BITS];
         #pragma unroll
         for (int u = 0; u < kRowsPerThr; ++u) {
             #pragma unroll
             for (int c = 0; c < kR; ++c) {
-                acc3[u][c][0] = 0u;
-                acc3[u][c][1] = 0u;
-                acc3[u][c][2] = 0u;
+                #pragma unroll
+                for (int p = 0; p < ACT_BITS; ++p) {
+                    accp[u][c][p] = 0u;
+                }
             }
         }
         for (int ai = 0; ai < n_active; ++ai) {
@@ -575,16 +578,17 @@ __global__ __launch_bounds__(256, 2) void k_popsieve_shortlist_wave(
             }
             #pragma unroll
             for (int c = 0; c < kR; ++c) {
-                const int base = (ai * kR + c) * 3;
-                const uint32_t x0 = s_xinv[base + 0];
-                const uint32_t x1 = s_xinv[base + 1];
-                const uint32_t x2 = s_xinv[base + 2];
+                const int base = (ai * kR + c) * ACT_BITS;
+                uint32_t xw[ACT_BITS];
+                #pragma unroll
+                for (int p = 0; p < ACT_BITS; ++p) xw[p] = s_xinv[base + p];
                 #pragma unroll
                 for (int u = 0; u < kRowsPerThr; ++u) {
                     const uint32_t sw = wreg[u];
-                    acc3[u][c][0] += __popc((sw ^ x0) & mask);
-                    acc3[u][c][1] += __popc((sw ^ x1) & mask);
-                    acc3[u][c][2] += __popc((sw ^ x2) & mask);
+                    #pragma unroll
+                    for (int p = 0; p < ACT_BITS; ++p) {
+                        accp[u][c][p] += __popc((sw ^ xw[p]) & mask);
+                    }
                 }
             }
         }
@@ -592,7 +596,12 @@ __global__ __launch_bounds__(256, 2) void k_popsieve_shortlist_wave(
         for (int u = 0; u < kRowsPerThr; ++u) {
             #pragma unroll
             for (int c = 0; c < kR; ++c) {
-                acc_weighted[u][c] = (int32_t)(acc3[u][c][0] + (acc3[u][c][1] << 1) + (acc3[u][c][2] << 2));
+                uint32_t tot = 0u;
+                #pragma unroll
+                for (int p = 0; p < ACT_BITS; ++p) {
+                    tot += (accp[u][c][p] << p);
+                }
+                acc_weighted[u][c] = (int32_t)tot;
             }
         }
     } else {
@@ -1124,9 +1133,10 @@ extern "C" popsieve_status popsieve_hip_shortlist(
     if (p.micro_batch <= 0) p.micro_batch = POPSIEVE_HIP_MAX_CHUNK;
     if (!std::isfinite(p.clip_sigma)) return POPSIEVE_ERR_INVALID_ARG;
     if (!(p.clip_sigma > 0.0f)) {
-        p.clip_sigma = (idx->use_hadamard && p.act_bits == 3) ? 2.4f : 3.0f;
+        p.clip_sigma = (idx->use_hadamard && p.act_bits == 2) ? 1.96f
+                     : ((idx->use_hadamard && p.act_bits == 3) ? 2.4f : 3.0f);
     }
-    if (p.act_bits < 2 || p.act_bits > 4) return POPSIEVE_ERR_UNSUPPORTED;
+    if (p.act_bits < 1 || p.act_bits > 4) return POPSIEVE_ERR_UNSUPPORTED;
     if (p.r_per_wave < 1 || p.r_per_wave > 2) return POPSIEVE_ERR_UNSUPPORTED;
     if (p.max_words < 0 || p.energy_mode < POPSIEVE_ENERGY_FULL || p.energy_mode > POPSIEVE_ENERGY_HYBRID) {
         return POPSIEVE_ERR_INVALID_ARG;
@@ -1228,11 +1238,13 @@ extern "C" popsieve_status popsieve_hip_shortlist(
             } while (0)
 
         if (idx->weight_bits == 1) {
-            if      (p.act_bits == 2) DISPATCH_SL(1, 2);
+            if      (p.act_bits == 1) DISPATCH_SL(1, 1);
+            else if (p.act_bits == 2) DISPATCH_SL(1, 2);
             else if (p.act_bits == 3) DISPATCH_SL(1, 3);
             else                      DISPATCH_SL(1, 4);
         } else {
-            if      (p.act_bits == 2) DISPATCH_SL(2, 2);
+            if      (p.act_bits == 1) DISPATCH_SL(2, 1);
+            else if (p.act_bits == 2) DISPATCH_SL(2, 2);
             else if (p.act_bits == 3) DISPATCH_SL(2, 3);
             else                      DISPATCH_SL(2, 4);
         }
