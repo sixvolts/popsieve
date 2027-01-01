@@ -1,0 +1,114 @@
+# AMD Instinct MI100 (`gfx908`, Wave64) Evaluation & Integration Notes
+
+Hardware & environment:
+- **Host:** 10× AMD Instinct MI100 (`gfx908:sramecc+:xnack-`, 32 GiB HBM2e, 120 CUs, native Wave64)
+- **Models tested:**
+  - **NemoChonk-Flash-422B-A24B-Preview MTP** (`output.weight` `Q8_0`, `[262,144 × 5,632]`, `1,496 MiB`; 1-bit index = `177 MiB`; 2-round `block=512` FWHT)
+  - **GLM-5.3-Flash MTP** (`output.weight` `Q8_0`, `[154,880 × 4,096]`, `642.8 MiB`; 1-bit index = `76.2 MiB`; 1-round `block=4096` FWHT)
+- **Production runtime:** Custom `llama.cpp` HIP fork (`ggml/src/ggml-cuda/mtp-shortlist.cu`), 10-GPU pipeline+TP serving (`-np 6`, `--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-sampling probabilistic`, `--temp 0.7 --top-p 0.95 --top-k 40 --min-p 0.01`).
+
+---
+
+## 1. Key Findings & Takeaways
+
+1. **Massive kurtosis collapse on NemoChonk MTP (`20.17 → 0.17`, ~119×):**
+   - Unrotated NemoChonk MTP `output.weight` has heavy weight outliers (`excess kurtosis = 20.17`). PopSieve's 2-round `block=512` orthogonal FWHT drops kurtosis to `0.17` with zero extra VRAM in `sign_table` (`+66 KiB` metadata).
+   - GLM-5.3 MTP `output.weight` is already well-behaved (`excess kurtosis = 0.22 → 0.16`), so Hadamard gives a smaller (still positive) tail-recall boost (`R@10: 99.2% → 100.0%`, `R@16: 98.7% → 100.0%`).
+
+2. **Critical interaction: Do NOT pair Hadamard with `dynamic_x` word truncation (`K_eff < K`)!**
+   - Unrotated `dynamic_x` (`K_eff = 2560`, 80/176 words) works because transformer activation energy is heavily concentrated in outlier channels (~80%+ of `||x||²` in top 80 words).
+   - Hadamard spreads activation energy **uniformly across all `K` dimensions**. Running `dynamic_x` (`80/176` words) *after* Hadamard throws away ~55% of the rotated signal and degrades real end-to-end acceptance (`49.0% → 42.5%` single-stream, `51.2% → 50.3%` 6-stream).
+   - Switching to **`energy_mode = full` (`max_active_words = 0`) whenever Hadamard is enabled** flips the result into a clear, decisive production win:
+     - **Single-stream probabilistic (`temp=0.7`):** `69.40 → 71.76 t/s` (**+3.4%**), acceptance `48.13% → 50.60%` (**+2.47 pp**).
+     - **6-stream concurrent probabilistic (`temp=0.7`):** `81.53 → 88.06 agg t/s` (**+8.0%**), acceptance `46.74% → 53.41%` (**+6.67 pp**).
+     - **Greedy (`temp=0`):** acceptance `57.05% → 58.48%` (**+1.43 pp**), `79.56 → 77.85 t/s` (`+1.2 ms/rnd` for reading full `K` instead of `2560`).
+   - **Recommendation for `popsieve` defaults / guidance:** When `use_hadamard = 1`, default `energy_mode` to `FULL` (or `max_words = 0`). Keep `DYNAMIC_X` only for unrotated indices.
+
+3. **`3b@3s` + Hadamard strictly beats `4b@4s` on MI100:**
+   - With Hadamard enabled, `4b@4s` adds essentially zero recall over `3b@3s` (`99.6%` vs `99.7%` `R@40` on NemoChonk) while adding `+20 µs` (`N=1`) to `+150 µs` (`N=6`) of popcount ALU latency.
+
+4. **Wave64 `uint4` Stage-1 kernel is ~2× faster than scalar `popsieve_hip.hip` on MI100:**
+   - `backends/hip/popsieve_hip.hip` uses 1 row/thread scalar `uint32_t` loads across 2–3 kernels (`fwht` + `prep` + `shortlist`), measuring **`400.3 µs` (`N=1`) / `1117.0 µs` (`N=6`)** on NemoChonk (`raw_dyn_r2`).
+   - Our `llama.cpp` `mtp-shortlist.cu` fuses prep + Stage 1 into one Wave64 kernel with `uint4` loads (4 rows/thread = 256 rows/wave64, 0 VGPR spills), measuring **`202.4 µs` (`N=1`) / `611.1 µs` (`N=6`)** on the exact same `[262,144 × 5,632]` Q8_0 GGUF (**1.98× faster at `N=1`, 1.83× faster at `N=6`**).
+   - Porting the Wave64 `uint4` 4-rows/thread layout + fused LDS bit-slicing back into `backends/hip/popsieve_hip.hip` is an easy ~2× MI100/CDNA speedup.
+
+5. **GGUF loader fix (`python/popsieve_io.py`):**
+   - NemoChonk MTP GGUF stores `output.weight` as 4D-padded `(1, 1, 262144, 5632)`. Squeezing leading singleton dimensions (`while len(row_major_shape) > 2 and row_major_shape[0] == 1`) allows `popsieve_analyze.py` to inspect it cleanly.
+
+---
+
+## 2. Standalone `popsieve` Verification & Recall Sweeps (`gfx908`)
+
+- **`ctest` (C99 reference):** 2/2 PASS.
+- **`backends/hip/bench_hip_gfx908`:** **100% bit-exact parity** vs C99 reference on MI100 across all modes (`1b`/`2b`, `2b–4b` acts, `full`/`dynamic_x`/`static_w`/`hybrid`, Hadamard `K=2048` 1-round & `K=2304` 2-round, `Q8_0`/`F32`, NaN/Inf/OOB).
+
+### NemoChonk MTP (`[262,144 × 5,632]` Q8_0, `kurtosis: 20.17 → 0.17`)
+*`popsieve_analyze.py` (`N=24` realistic probes) + standalone `popsieve_hip.hip` MI100 timings:*
+
+| Config (`1b`, `3b@3s`) | `M` | `R@1` | `R@10` | `R@16` | `R@40` | `popsieve_hip` `N=1` | `popsieve_hip` `N=6` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `raw / dyn_x K=2560 / r=2` | 2048 | 100.0% | 95.4% | 94.8% | 87.8% | 400.3 µs | 1117.0 µs |
+| `had / dyn_x K=2560 / r=2` | 2048 | 100.0% | 99.6% | 98.2% | 93.1% | 405.6 µs | 1090.8 µs |
+| `had / dyn_x K=2560 / r=1` | 1024 | 100.0% | 94.6% | 92.2% | 82.3% | 332.3 µs | 939.5 µs |
+| `had / full K=5632 / r=1` | 1024 | 100.0% | 99.6% | 98.4% | 95.1% | 437.3 µs | 1585.9 µs |
+| `had / full K=5632 / r=2` | 2048 | **100.0%** | **100.0%** | **100.0%** | **99.7%** | 510.2 µs | 1750.2 µs |
+
+### GLM-5.3 MTP (`[154,880 × 4,096]` Q8_0, `kurtosis: 0.22 → 0.16`)
+| Config (`1b`, `3b@3s`) | `M` | `R@1` | `R@10` | `R@16` | `R@40` | `popsieve_hip` `N=1` | `popsieve_hip` `N=6` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `raw / full K=4096 / r=2` | 1210 | 100.0% | 99.2% | 98.7% | 96.4% | 314.0 µs | 956.0 µs |
+| `had / full K=4096 / r=2` | 1210 | **100.0%** | **100.0%** | **100.0%** | **96.7%** | 322.4 µs | 951.3 µs |
+| `had / full K=4096 / r=1` | 605 | 100.0% | 97.1% | 95.3% | 87.3% | 290.8 µs | 877.3 µs |
+| `had / dyn_x K=2560 / r=2` | 1210 | 100.0% | 97.9% | — | — | 300.1 µs | 759.1 µs |
+
+---
+
+## 3. `llama.cpp` Integration Architecture (`mtp-shortlist.cu`)
+
+To keep Stage 1 (`mtp_sign_bitslice3_wavetop_kernel`) at **0 VGPR spills** and preserve **HIP graph capture safety** (zero runtime allocations):
+1. **Static metadata tensor (`mtp_hadamard_meta`):** Allocated once alongside `mtp_sign_table` on `model.dev_output()` (`GGML_TYPE_I32 [K, two_round ? 3 : 1]`, storing SplitMix64 `d1`, `perm`, `d2`; `16 KiB` for `K=4096`, `66 KiB` for `K=5632`).
+2. **Load-time `mtp_sign_build_hadamard_kernel`:** 1 block (256 threads) per `slot` in `V_pad`, dequantizing `Q4_K`/`Q6_K`/`Q8_0` row into LDS, running in-LDS block-FWHT (`h_block = K & -K`, 2 rounds if `h_block < K`), computing `mean(|W'|)`, and packing 1-bit signs. Builds NemoChonk's `[262,144 × 5,632]` Q8_0 table in **`~116–136 ms`** on MI100 (**11–24 VGPRs, 48 SGPRs, 0 VGPR/SGPR spills**).
+3. **Runtime `ggml_internal_mtp_hadamard_x`:** Graph-native GGML op (`grid = N, block = 256`, dynamic LDS = `(two_round ? 2*K : K) * 4` bytes; `44 KiB` for `K=5632`, `16 KiB` for `K=4096`). Uses warp-shuffle FWHT (`__shfl_xor`) for `h < min(h_block, WARP_SIZE)` (eliminating LDS bank conflicts and reducing 18 inter-stage barriers to 8 on Wave64 for `K=5632`) followed by cross-wave LDS butterflies (**~11 VGPRs, 28 SGPRs, 0 spills**). Output `x_rot` is allocated in GGML's standard compute buffer; Stage 1 reads `x_rot` while Stage 2 (`mtp_gather_gemv`) reads unmodified `W` and `x`.
+4. **Controls:** `LLAMA_MTP_HADAMARD=1|0` (default `1`), `LLAMA_MTP_SHORTLIST_K=1|2` (default `2`), `LLAMA_MTP_SHORTLIST_MAX_K=...` (defaults to `0` / full `K` when Hadamard is active; `2560` / `4096` when unrotated).
+
+### Direct GPU-1 Microbenchmark on Real NemoChonk MTP GGUF (`[262,144 × 5,632]` Q8_0)
+*Token-aligned probes with 12× transformer activation outliers (`N=16` for recall; `N=1`/`N=6` non-graph-captured wall time):*
+
+| Config (`mtp-shortlist.cu`) | `N=1` (no graph) | `N=6` (no graph) | `R@1` | `R@10` | `R@40` |
+|---|---:|---:|---:|---:|---:|
+| `raw_dyn_r2` (old default) | 202.4 µs | 611.1 µs | 93.8% | 91.9% | 81.4% |
+| `raw_full_r2` | — | — | 93.8% | 93.8% | 91.6% |
+| `had_dyn_r2` | 261.2 µs | 641.1 µs | 100.0% | 96.2% | 90.6% |
+| `had_dyn_r1` | 253.0 µs | 573.2 µs | 100.0% | 86.9% | 75.9% |
+| `had_full_r1` | 318.2 µs | 811.7 µs | 100.0% | 95.6% | 93.0% |
+| **`had_full_r2` (new default)** | 327.6 µs | 881.2 µs | **100.0%** | **99.4%** | **98.8%** |
+
+*(Note: ~40–50 µs of the non-graph `N=1` delta above is host-side HIP kernel launch overhead for the extra `mtp_hadamard_x` op; inside captured HIP graphs during server decode, step-time overhead for `had_dyn_r2` vs `raw_dyn_r2` is `< 0.1 ms/round` and `had_full_r2` adds only `~0.38 ms` of head work across 3 draft steps — slightly amplified in server greedy `ms/rnd` by trunk verify variance and fully offset in probabilistic decode by higher acceptance.)*
+
+---
+
+## 4. 10-GPU NemoChonk-422B End-to-End A/B Benchmarks
+
+All runs use the exact production 10-GPU command line (`NemoChonk-Flash-422B-A24B-Preview-MXFP4-Q8_0` + `MTP-MXFP4-Q8_0` on `ROCm9` + BF16 `mmproj`, `-np 6`, `--spec-draft-n-max 3 --spec-draft-sampling probabilistic`, `--temp 0.7 --top-p 0.95 --top-k 40 --min-p 0.01`, HIP graphs enabled).
+
+### Pass 1: 4-Config Sweep (Discovering the `Hadamard + dyn_x` Anti-Pattern)
+*(2 greedy × 256 tok, 3 prob × 256 tok, 1 wave × 6 × 192 tok concurrent):*
+
+| Config | Single-Stream (`SS`, 5 prompts) | `SS ms/rnd` | 6-Stream Concurrent (`C6`) | `C6` Draft Acc |
+|---|---:|---:|---:|---:|
+| `raw_dyn_r2` | 72.81 t/s (48.97% acc) | 33.61 ms | 85.19 agg t/s | 51.18% (692/1352) |
+| `had_dyn_r2` *(anti-pattern)* | 66.61 t/s (42.54% acc) | 33.89 ms | 83.09 agg t/s | 50.29% (687/1366) |
+| `had_dyn_r1` | 69.69 t/s (47.42% acc) | 34.45 ms | 91.15 agg t/s (+7.0%) | 52.60% (698/1327) |
+| `had_full_r1` | 68.18 t/s (46.34% acc) | 34.66 ms | **92.08 agg t/s (+8.1%)** | **62.79% (746/1188)** |
+
+### Pass 2: Large-Sample Production A/B (`raw_dyn_r2` vs New Default `had_full_r2`)
+*(4 greedy × 256 tok = 1,024 tok; 6 prob single-stream × 256 tok = 1,536 tok; 2 waves × 6 × 192 tok = 2,304 tok concurrent; ~4,864 generated tokens/config):*
+
+| Workload | `raw_dyn_r2` (Old Default) | `had_full_r2` (New Default) | Delta |
+|---|---:|---:|---:|
+| **Greedy (`temp=0`, 4×256)** | 79.56 t/s (`33.78 ms/rnd`, **57.05%** `643/1127`) | 77.85 t/s (`34.98 ms/rnd`, **58.48%** `648/1108`) | **+1.43 pp acc**, -2.1% t/s |
+| **Prob Single-Stream (`temp=0.7`, 6×256)** | 69.40 t/s (`34.86 ms/rnd`, **48.13%** `901/1872`) | **71.76 t/s** (`34.73 ms/rnd`, **50.60%** `843/1666`) | **+2.47 pp acc, +3.4% t/s** |
+| **Prob 6-Stream Concurrent (`2×6×192`)** | 81.53 agg t/s (**46.74%** `1332/2850`) | **88.06 agg t/s** (**53.41%** `1388/2599`) | **+6.67 pp acc, +8.0% agg t/s** |
+
+### Bottom Line
+On high-kurtosis heads like NemoChonk MTP (`kurtosis = 20.17`), **PopSieve Hadamard + full `K` (`r=2`)** delivers a **+3.4% single-stream** and **+8.0% 6-stream concurrent** real-world throughput win under probabilistic speculative decoding, driven directly by **+2.5 to +6.7 pp higher draft acceptance** (`R@40: 81.4% → 98.8%`).

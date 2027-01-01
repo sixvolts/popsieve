@@ -243,6 +243,8 @@ def _parse_single_gguf(path: Path) -> Tuple[Dict[str, Any], List[TensorInfo]]:
 
             # GGUF dims are column-major [ne0=K, ne1=V, ...]; reverse to row-major [V, K]
             row_major_shape = tuple(int(d) for d in reversed(dims))
+            while len(row_major_shape) > 2 and row_major_shape[0] == 1:
+                row_major_shape = row_major_shape[1:]
             ne0 = int(dims[0]) if dims else 0
             n_rows = 1
             for d in dims[1:]:
